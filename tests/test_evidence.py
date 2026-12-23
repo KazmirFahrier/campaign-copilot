@@ -217,6 +217,10 @@ def test_a_column_the_model_authored_licenses_nothing(guard: SqlGuard, expressio
     [
         f"select count(*) as n from (select channel from {T} limit 4120) q",
         f"select count(*) as n from {T} using sample 40 rows",
+        f"select count(*) as n from (select channel from {T} union all "
+        f"(select channel from {T} limit 412)) q",
+        f"with few as (select channel from {T} limit 412) select count(*) as n "
+        f"from (select channel from few union all select channel from {T}) q",
         f"with q(p) as (select '412000' from {T}) select p::int as n from q",
         f"select sum(spend_usd) as n from {T} union all select '5'::int as n from {T}",
     ],

@@ -188,9 +188,17 @@ class Lineage:
                 return True
             if self._is_row_limited(source, depth + 1):
                 return True
-            if any(self._is_row_limited(s, depth + 1) for s in source.union_scopes or []):
+            if isinstance(query, exp.SetOperation) and self._is_union_limited(query, depth):
                 return True
         return False
+
+    def _is_union_limited(self, query: exp.SetOperation, depth: int) -> bool:
+        if query.find(exp.Limit, exp.Offset, exp.Fetch, exp.TableSample):
+            return True
+        return any(
+            self._is_row_limited(self._scopes.get(id(select)), depth + 1)
+            for select in self._branches(query)
+        )
 
     def _resolve(
         self, column: exp.Column, scope: Scope | None, seen: frozenset[int]
