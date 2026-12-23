@@ -182,6 +182,29 @@ def test_run_sql_rejects_invented_arithmetic(sql_tool: RunSqlTool) -> None:
     assert result.error_code == "UNREGISTERED_AGGREGATE"
 
 
+@pytest.mark.parametrize("sql", ["select 'abc", "select " + "(" * 900 + "1" + ")" * 900])
+def test_run_sql_survives_a_query_the_parser_cannot_read(
+    sql_tool: RunSqlTool, sql: str
+) -> None:
+    """An unclosed quote raised past the tool and ended the run (docs/AUDIT.md, R12-4)."""
+    result = sql_tool.run(sql=sql)
+    assert not result.ok
+    assert result.error_code == "PARSE_ERROR"
+
+
+def test_a_slow_query_is_stopped(sql_tool: RunSqlTool) -> None:
+    """The guard passes this: one count over a legal join of 19 trillion rows (R12-3)."""
+    sql = f"select count(*) as n from {TABLE} a, {TABLE} b, {TABLE} c, {TABLE} d"
+    impatient = RunSqlTool(
+        guard=sql_tool.guard, warehouse=Warehouse(sql_tool.warehouse.db_path, 0.2)
+    )
+    started = time.monotonic()
+    result = impatient.run(sql=sql)
+    assert result.error_code == "QUERY_TIMEOUT"
+    assert time.monotonic() - started < 5
+    assert sql_tool.run(sql=f"select sum(clicks) as clicks from {TABLE}").ok
+
+
 def test_run_sql_reports_the_clamped_limit(sql_tool: RunSqlTool) -> None:
     result = sql_tool.run(sql=f"select channel from {TABLE} limit 999999")
     assert result.ok

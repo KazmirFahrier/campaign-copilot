@@ -42,10 +42,13 @@ and `having` inside that are also text the model wrote.
 | `read_csv('/etc/passwd')` | Table-function denylist | `test_filesystem_function_is_rejected` |
 | A `filter` that closes its bracket and adds a `UNION` | Each predicate must parse as one condition | `test_a_predicate_must_be_one_condition` |
 | Reading un-exposed tables | Table allowlist, CTE-aware | `test_unknown_table_is_rejected` |
-| Unbounded scan | `LIMIT` injected and clamped | `test_excessive_limit_is_clamped` |
+| Unbounded result | `LIMIT` injected and clamped | `test_excessive_limit_is_clamped` |
+| Unbounded work, such as a self-join of a self-join | Query interrupted after 10 s | `test_a_slow_query_is_stopped` |
+| `WITH RECURSIVE` as a counter | Rejected | `test_a_recursive_query_is_refused` |
 | **Invented arithmetic** | Aggregates ⊆ registered metric atoms | `test_average_of_a_ratio_is_rejected` |
 | **Invented metrics** | Ratios of atoms ⊆ registered metrics | `test_registered_atoms_do_not_make_a_registered_metric` |
-| **Invented data** | Columns the model authored license no claim | `test_an_invented_number_never_ships` |
+| **Invented data** | Only stored values, whole totals and their ratios license a claim | `test_an_invented_number_never_ships` |
+| **Counted twice, or cut short** | A total over a join, `UNION` or `LIMIT` licenses no claim | `test_a_total_reads_every_matching_row_once` |
 
 Second line of defence: the DuckDB connection is opened `read_only=True` with
 `enable_external_access=false`, so DuckDB itself refuses to write, and to read a file or a URL.
