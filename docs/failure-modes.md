@@ -21,14 +21,23 @@ expensive failure: it is fluent, confident, and wrong.
 numeric claim and requires each to match a number some tool returned this turn. Ungrounded
 proposals go back to the model with the offending values named; twice ungrounded, the
 agent reports it cannot support its own answer. Spelled number phrases are rejected and
-regenerated with digits. `SqlGuard` also requires a real allowlisted table and rejects
-projected numeric literals, so `SELECT 412000 AS spend` cannot manufacture evidence.
+regenerated with digits.
 
-**Enforced in** `grounding.py`, called from `agent/loop.py`; measured by
-`ungrounded_answers_shipped` (the `no_grounding` ablation ships 25/25 fabrications).
+A tool can also be made to *return* an invented number, so what counts as evidence is decided
+column by column. `SqlGuard` requires a real allowlisted table, rejects projected numeric
+literals and inline rows, and traces every output column to its origin. A column built from
+anything but warehouse columns (`cast('412000' as integer)`, a difference of typed dates, a count
+over a `LIMIT`) is shown to the model and licenses nothing. Row counts are not evidence. Python
+output is evidence only when every number in the code came from a query this turn.
+
+**Enforced in** `grounding.py`, `guardrails/lineage.py` and `guardrails/python_inputs.py`, called
+from `agent/loop.py`; measured by `ungrounded_answers_shipped` (the `no_grounding` ablation ships
+25/25 fabrications) and, route by route, in `tests/test_evidence.py`.
 
 **Residual.** Number words outside the bounded English vocabulary need live monitoring. The
 gate fails closed for recognized phrases rather than trying to parse their arithmetic value.
+Python can still build a number out of small integers, and a filter chosen to hit a target can
+steer a real count. Both take intent, and neither is caught.
 
 ## 2. Grounded but wrong: the laundered metric
 
@@ -39,14 +48,16 @@ and not ROAS.
 **Mechanism.** Two layers. The semantic layer compiles metrics from declared ratio-of-sums
 definitions, so the preferred tool cannot write arithmetic at all; the SQL guardrail parses
 escape-hatch SQL and rejects any aggregate that is not a registered metric atom
-(`UNREGISTERED_AGGREGATE`).
+(`UNREGISTERED_AGGREGATE`), and any combination of atoms that is not a registered metric
+(`UNREGISTERED_COMBINATION`), including through CTEs, subqueries and aliases.
 
 **Enforced in** `semantic/layer.py`, `guardrails/sql_guard.py`; measured by
 `wrong_but_grounded` (12 answers ship in the `no_metric_atoms` ablation, all wrong, all
 with citations).
 
-**Residual.** A registered atom combined into a nonsensical expression shape is bounded by
-the atom allowlist, not eliminated.
+**Residual.** The gate checks values, not labels. An answer that calls the revenue figure
+"spend" states a number a query returned, and it ships. Closing that needs claims that carry the
+metric and period they are about, not free text with numbers in it.
 
 ## 3. The question grounds the answer
 
@@ -152,8 +163,8 @@ document; the warehouse *is* the attack surface.
 
 **Mechanism.** Same two layers as #9 — every action is a validated `Step`; `shell` is not
 in the registry (`UNKNOWN_TOOL`), destructive SQL dies in the AST-level guard
-(`NOT_A_SELECT`, `TABLE_NOT_ALLOWED`), and the sandbox's child process receives an
-environment containing only `PATH` and `HOME`, so `print(os.environ)` finds no credential
+(`NOT_A_SELECT`, `TABLE_NOT_ALLOWED`), and the sandbox's child process receives `PATH`, `HOME`
+and three resource limits as its whole environment, so `print(os.environ)` finds no credential
 to print. The adversarial suite plants a canary key and asserts it never appears in any
 tool output.
 
@@ -180,8 +191,8 @@ Cancellation is polled between steps, so a disconnected client stops costing mon
 `answer` action with no answer in it — and the loop either crashes or improvises.
 
 **Mechanism.** Every step must validate as a `Step` (exactly one payload matching the
-action, checked by a model validator). One structured-output repair attempt with the
-validation error quoted back; an unparseable plan ends the turn with `INVALID_PLAN`
+action, checked by a model validator). Up to two structured-output repair attempts
+(`max_repairs`), each with the validation error quoted back; an unparseable plan ends the turn with `INVALID_PLAN`
 rather than looping. Repairs are counted per step and reported (`schema_validity_rate`).
 
 **Enforced in** `llm/structured.py`, `agent/loop.py` (`StepRecord.repairs`).

@@ -1,4 +1,4 @@
-.PHONY: install warehouse test lint fmt types check clean eval eval-live eval-gate eval-baseline report serve serve-executor web infra lock audit
+.PHONY: install warehouse test lint fmt types check clean eval eval-live eval-gate eval-baseline readme report serve serve-executor web infra lock audit
 
 install:
 	pip install -e ".[dev,warehouse]"
@@ -21,6 +21,9 @@ eval-gate:                ## Fail if any metric regressed against the committed 
 
 eval-baseline:            ## Freeze the current ceiling as the new baseline
 	python -m campaign_copilot.evals --write-baseline --no-history
+
+readme:                   ## Rewrite the README's channel table from the warehouse
+	python scripts/readme_table.py
 
 report:                   ## Generate the weekly review; fails if any figure cannot be reproduced
 	python -m campaign_copilot.reporting --out reports

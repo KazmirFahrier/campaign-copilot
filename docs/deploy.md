@@ -1,7 +1,7 @@
 # Production deployment
 
-Campaign Copilot is deployed in Google Cloud project
-`project-7a19790b-edfc-40dc-8f0`, region `us-central1`.
+Campaign Copilot is deployed in one Google Cloud project, region `us-central1`. The project id and
+the alert address below are placeholders. Put your own in.
 
 | Component | Production value |
 |---|---|
@@ -11,7 +11,7 @@ Campaign Copilot is deployed in Google Cloud project
 | Images | Artifact Registry, immutable Git commit tags |
 | Secrets | Secret Manager, resource level access for the API identity only |
 | Monitoring | readiness uptime check, error and readiness alerts, production dashboard |
-| Notifications | `kazmirfahrier1989@gmail.com` |
+| Notifications | email, set with `alert_email` |
 
 The current verification record and deployed Git release are in the final section of this
 document. The API is public at the Cloud Run edge so clients can reach it, but every `/v1/*`
@@ -63,7 +63,7 @@ multi region availability.
 Use the Git commit as the image tag. Never deploy `latest`.
 
 ```bash
-PROJECT=project-7a19790b-edfc-40dc-8f0
+PROJECT=your-project-id
 REGION=us-central1
 TAG=$(git rev-parse --short HEAD)
 
@@ -77,7 +77,7 @@ terraform -chdir=deploy/terraform init \
 terraform -chdir=deploy/terraform plan \
   -var="project_id=${PROJECT}" \
   -var="image_tag=${TAG}" \
-  -var="alert_email=kazmirfahrier1989@gmail.com" \
+  -var="alert_email=you@example.com" \
   -out=/tmp/campaign-copilot.tfplan
 terraform -chdir=deploy/terraform apply /tmp/campaign-copilot.tfplan
 ```
@@ -125,7 +125,9 @@ Secret Manager, Vertex AI, and monitoring resources. The final release id and li
 result are updated with each verified release. See [`runbook.md`](runbook.md) for incident
 response and rollback.
 
-Verified release: `f556190`.
+Verified release: `f556190`. It predates audit round eleven, so the live service keeps the
+behaviour described there until the next release. After deploying, also check that two sessions do
+not share Python variables and that anonymous `/metrics` returns 401.
 
 | Check | Result |
 |---|---|
