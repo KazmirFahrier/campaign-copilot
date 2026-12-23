@@ -13,6 +13,11 @@ export interface ChatOptions {
   readonly sessionId?: string;
   readonly signal?: AbortSignal;
   readonly requestId?: string;
+  /**
+   * The API's bearer token. It is one shared secret, so use this from a server you control and
+   * never from a page the public can load: anything shipped to a browser is published.
+   */
+  readonly token?: string;
 }
 
 export async function* streamChat(
@@ -21,6 +26,7 @@ export async function* streamChat(
 ): AsyncGenerator<AgentEvent, void, undefined> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (options.requestId) headers["X-Request-ID"] = options.requestId;
+  if (options.token) headers["Authorization"] = `Bearer ${options.token}`;
 
   const init: RequestInit = {
     method: "POST",

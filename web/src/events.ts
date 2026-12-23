@@ -16,6 +16,7 @@ export type AgentEvent =
   | { type: "clarify"; question: string; request_id: string }
   | { type: "compressed"; turns: number; request_id: string }
   | { type: "answer"; text: string; request_id: string }
+  | { type: "cancelled"; step: number; request_id: string }
   | { type: "error"; reason: string; text: string; request_id: string }
   | { type: "done"; ok: boolean; answer: string; request_id: string };
 
@@ -35,7 +36,7 @@ export function parseEvent(raw: string): AgentEvent | null {
 
   const known: readonly AgentEventType[] = [
     "start", "step", "tool_call", "tool_result", "grounding", "clarify", "compressed",
-    "answer", "error", "done",
+    "answer", "cancelled", "error", "done",
   ];
   return known.includes(candidate.type as AgentEventType) ? (value as AgentEvent) : null;
 }
@@ -88,6 +89,8 @@ export function describe(event: AgentEvent): string {
       return `Compressed ${event.turns} older turns into the running summary`;
     case "answer":
       return "Answer accepted";
+    case "cancelled":
+      return `Cancelled before step ${event.step + 1}`;
     case "error":
       return `Error (${event.reason}): ${event.text}`;
     case "done":
