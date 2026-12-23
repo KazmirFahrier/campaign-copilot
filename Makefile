@@ -42,7 +42,7 @@ infra:                    ## Format-check and validate the Terraform
 
 lock:                     ## Refresh the cross-platform lock and hashed Docker inputs
 	uv lock
-	uv export --frozen --no-header --no-dev --extra reporting --extra service --no-emit-project --format requirements-txt --output-file requirements-production.lock
+	uv export --frozen --no-header --no-dev --extra service --no-emit-project --format requirements-txt --output-file requirements-production.lock
 	uv export --frozen --no-header --no-dev --extra executor --no-emit-project --format requirements-txt --output-file requirements-executor.lock
 	uv export --frozen --no-header --only-group build --no-emit-project --format requirements-txt --output-file requirements-build.lock
 
