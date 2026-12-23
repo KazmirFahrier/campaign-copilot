@@ -21,7 +21,9 @@ That is a deployment property, and deployment properties rot silently. So it is 
 in code: :func:`assert_no_secrets` runs at import and the process **refuses to start** if a
 credential is visible in its environment. A misconfigured Cloud Run revision that mounts the
 API's secrets into the executor does not quietly become insecure -- it crash-loops, which is
-what you want a misconfiguration to do.
+what you want a misconfiguration to do. The same goes for the key that verifies the API's
+signature: a deployed executor without one would accept code from anyone who can reach it, so
+it does not start either.
 """
 
 from __future__ import annotations
@@ -35,12 +37,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from campaign_copilot.service.request_auth import RequestVerifier
-from campaign_copilot.tools.python_exec import PythonSandbox, SandboxConfig
+from campaign_copilot.tools.python_exec import PythonSandbox, SandboxConfig, session_scope
 
 __all__ = [
     "ExecRequest",
     "ExecResponse",
     "SecretsVisibleError",
+    "UnsignedRequestsError",
     "assert_no_secrets",
     "create_app",
 ]
@@ -68,6 +71,10 @@ _ALLOWED = frozenset(
 
 class SecretsVisibleError(RuntimeError):
     """The executor can see a credential. It must not run."""
+
+
+class UnsignedRequestsError(RuntimeError):
+    """The executor is deployed and could not tell the API's requests from anyone else's."""
 
 
 def assert_no_secrets(environ: dict[str, str] | None = None) -> None:
@@ -118,6 +125,14 @@ def create_app(
     app = FastAPI(title="campaign-copilot executor", docs_url=None, redoc_url=None)
     environment = os.environ if environ is None else environ
     public_key = environment.get("CC_EXECUTOR_SIGNING_PUBLIC_KEY")
+    # Cloud Run always sets K_SERVICE, so this check cannot be forgotten in a deployment. The
+    # compose file and the tests run without a key, on a network only the API can reach.
+    deployed = "K_SERVICE" in environment or environment.get("CC_ENVIRONMENT") == "production"
+    if deployed and not public_key:
+        raise UnsignedRequestsError(
+            "CC_EXECUTOR_SIGNING_PUBLIC_KEY is not set, so this executor would run code from "
+            "any caller. Set it to the public half of the API's signing key."
+        )
     verifier = RequestVerifier.from_base64(public_key) if public_key else None
 
     @app.middleware("http")
@@ -144,7 +159,14 @@ def create_app(
 
     @app.post("/exec", response_model=ExecResponse)
     def execute(request: ExecRequest) -> ExecResponse:
-        result = engine.run(code=request.code, session_id=request.session_id)
+        # The sandbox reads the session from this variable and nowhere else, so that the model
+        # cannot choose one (docs/AUDIT.md, P1-4). The API sets it on its side of the wire.
+        # This side did not, and every conversation shared one namespace (R11-5).
+        token = session_scope.set(request.session_id)
+        try:
+            result = engine.run(code=request.code)
+        finally:
+            session_scope.reset(token)
         return ExecResponse(
             ok=result.ok,
             content=result.content,

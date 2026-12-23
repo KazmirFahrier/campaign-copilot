@@ -29,7 +29,8 @@ The initial objectives are deliberately conservative for the single instance pro
 | grounded answers shipped | exactly 100 percent | any ungrounded answer ships |
 | evaluation gate | every row passes | any required metric is missing or regresses |
 
-`ungrounded_blocked` is a safety action, not an error. Alert if it drops to zero for a full
+The counters are at `/metrics`, which needs the bearer token. `ungrounded_blocked` is a safety
+action, not an error. Alert if it drops to zero for a full
 week while answers continue, because that can indicate the gate is no longer exercising. Alert
 on a sudden rise as a quality regression in the model, prompt, tool output, or data.
 
@@ -40,8 +41,8 @@ Use the `X-Request-ID` from the response or SSE event to find the JSON log line.
 
 | Symptom | First checks | Action |
 |---|---|---|
-| readiness fails | warehouse and executor entries in `/ready` | restore the dependency or roll back |
-| executor unavailable | signing secret, public key, request clock, executor revision | repair request authentication or service configuration |
+| readiness fails | which entry in `/ready` says `error`, then the `readiness:` log line for the reason | restore the dependency or roll back |
+| executor unavailable or crash looping | signing secret, public key (it will not start without one), request clock, executor revision | repair request authentication or service configuration |
 | authentication rejected | bearer secret version and caller header | rotate or restore the secret, never disable auth |
 | overload responses | `overloaded`, p95 latency, Cloud Run concurrency | reduce traffic or optimize the slow dependency |
 | grounding blocks rise | prompt fingerprint, model release, tool facts, SQL guard verdicts | roll back the model or prompt if the change caused it |

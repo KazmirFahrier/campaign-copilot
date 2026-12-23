@@ -10,9 +10,11 @@ On the embedder. :class:`HashingEmbedder` runs offline, deterministically, with 
 download and no API key, which is what makes this testable in CI. It is **lexical, not
 semantic**: hashed word features with sublinear term-frequency weighting and L2
 normalization. It will not know that "spend" and "cost" are related. It is a stand-in that
-keeps the retrieval *plumbing* honest -- fusion, ranking, citation spans -- while the
-:class:`OpenAIEmbedder` is what runs in production. Calling it an embedding model would be
-the same category of lie as calling `python_exec` a sandbox, so it is not called that here.
+keeps the retrieval *plumbing* honest: fusion, ranking, citation spans. The deployed service
+uses it too. :class:`OpenAIEmbedder` is the drop-in for real semantic matching, and nothing in
+this repository constructs it yet (docs/AUDIT.md, R11-12). Calling the hash an embedding model
+would be the same category of lie as calling `python_exec` a sandbox, so it is not called that
+here.
 """
 
 from __future__ import annotations
@@ -147,7 +149,7 @@ class HashingEmbedder:
 
 
 class OpenAIEmbedder:
-    """Production embedder. Imported lazily; never touched by the test suite."""
+    """A real embedding model behind the same interface. Not wired up, and never tested."""
 
     def __init__(self, model: str = "text-embedding-3-small") -> None:
         """Import the SDK lazily so the package installs without it."""

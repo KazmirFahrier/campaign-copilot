@@ -15,7 +15,7 @@ Structure deliberately baked in, so that analytical questions have non-trivial a
 * Weekly seasonality (weekend traffic dip) and a Q4 holiday lift.
 * Channel-specific conversion rates and CPCs, so CAC genuinely differs by channel.
 * One campaign ("holiday_retarget") with creative fatigue: CTR decays over its flight.
-* Branded search converts at ~5x non-brand, which is why "exclude branded" is a real
+* Branded search converts at ~4.6x non-brand, which is why "exclude branded" is a real
   analyst instruction and a good ambiguity test case.
 * ~3% of sessions have a NULL campaign (direct traffic) to force COALESCE discipline.
 """

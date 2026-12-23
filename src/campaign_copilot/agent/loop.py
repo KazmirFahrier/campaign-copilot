@@ -34,6 +34,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 from campaign_copilot.grounding import GroundingChecker, GroundingReport, extract_numbers
+from campaign_copilot.guardrails.python_inputs import PythonLedger
 from campaign_copilot.llm.client import LLMClient, Message, Usage
 from campaign_copilot.llm.structured import StructuredGenerator, StructuredOutputError
 from campaign_copilot.memory import ConversationMemory
@@ -86,6 +87,12 @@ _SUMMARY_PROMPT = (
 _CANCELLED = (
     "The request was cancelled before it finished. Nothing was left half-done: cancellation "
     "happens between steps, never inside a tool call."
+)
+
+_UNSUPPORTED_INPUT = (
+    "\n\nNOTE: this code used inputs that no query returned this turn: {inputs}. Its output "
+    "cannot support a number in your answer. Query the inputs, paste them as returned, and "
+    "calculate again."
 )
 
 _BUDGET = (
@@ -282,6 +289,7 @@ class Agent:
 
         context_numbers = [float(c.value) for c in extract_numbers(question)]
         facts: list[float] = []
+        ledger = PythonLedger()
         # A query that correctly returns zero rows is still work. `bool(facts)` would say
         # otherwise, and "no campaign beat 2.5x" would stop being sayable.
         queries_run = False
@@ -296,7 +304,10 @@ class Agent:
             system, fit = self.memory.render(self._system())
             try:
                 step, stats = self._generator.generate(
-                    Step, [*fit.kept, *scratch], system=system
+                    Step,
+                    [*fit.kept, *scratch],
+                    system=system,
+                    max_tokens=self.memory.budget.max_output_tokens,
                 )
             except StructuredOutputError as err:
                 trace.steps.append(
@@ -400,9 +411,17 @@ class Agent:
                 )
             )
 
+            observation = result.content
             if result.ok:
                 consecutive_failures[call.tool] = 0
-                facts.extend(result.numeric_facts())
+                licensed = result.numeric_facts()
+                if call.tool == "python_exec":
+                    # Printed numbers are only as good as the numbers that went in.
+                    problems = ledger.admit(str(call.arguments.get("code", "")), facts)
+                    if problems:
+                        licensed = []
+                        observation += _UNSUPPORTED_INPUT.format(inputs=", ".join(problems[:5]))
+                facts.extend(licensed)
                 queries_run = queries_run or result.grounds_numbers
             else:
                 consecutive_failures[call.tool] = failures + 1
@@ -420,7 +439,7 @@ class Agent:
             # Tool output enters as a user turn: the vendor adapters flatten tool roles,
             # and a fabricated `role="tool"` turn is one more thing to get subtly wrong.
             scratch.append(
-                Message(role="user", content=f"TOOL RESULT ({call.tool}):\n{result.content}")
+                Message(role="user", content=f"TOOL RESULT ({call.tool}):\n{observation}")
             )
 
         last = trace.steps[-1].tool if trace.steps and trace.steps[-1].tool else "plan"

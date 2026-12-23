@@ -28,9 +28,10 @@ class SearchDocsTool:
     spec: ClassVar[ToolSpec] = ToolSpec(
         name="search_docs",
         description=(
-            "Search metric definitions, table schemas and analyst memos. Call this before "
-            "writing SQL to find the right table and the exact metric definition. Returns "
-            "documents, which are context -- never a source of numbers for your answer."
+            "Search the indexed reference documents: metric and dimension definitions, plus "
+            "any table schemas and analyst memos that were loaded. Call this before writing "
+            "SQL to find the exact metric definition. Returns documents, which are context -- "
+            "never a source of numbers for your answer."
         ),
         input_schema={
             "type": "object",

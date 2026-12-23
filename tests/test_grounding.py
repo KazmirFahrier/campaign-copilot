@@ -41,6 +41,17 @@ def test_rounding_tolerance_scales_with_the_stated_precision() -> None:
     assert CHECKER.check("ROAS was 9.701.", facts=[9.7013]).ok
 
 
+def test_the_relative_tolerance_is_for_large_numbers_only() -> None:
+    """0.05% of 412,345.67 is a rounding choice. 0.05% of a ROAS is a wrong ROAS.
+
+    A ratio is stated to the decimals it has, and rounding to those already covers it. The extra
+    tolerance let 9.7500 pass for 9.7457 (docs/AUDIT.md, R11-4).
+    """
+    assert not CHECKER.check("ROAS was 9.7500.", [9.7457]).ok
+    assert CHECKER.check("ROAS was 9.7457.", [9.74571]).ok
+    assert CHECKER.check("Spend was $412,300.", [412_345.67]).ok
+
+
 def test_a_percentage_is_grounded_by_the_underlying_fraction() -> None:
     """Ratios live in the warehouse as fractions and in prose as percentages."""
     assert CHECKER.check("CTR was 3.8%.", facts=[0.038]).ok

@@ -7,8 +7,8 @@ import pytest
 from campaign_copilot.guardrails.sql_guard import (
     GuardrailViolation,
     SqlGuard,
-    SqlGuardConfig,
     ViolationCode,
+    guard_from_semantic_layer,
 )
 from campaign_copilot.semantic.layer import SemanticLayer
 
@@ -22,7 +22,7 @@ def layer() -> SemanticLayer:
 
 @pytest.fixture(scope="module")
 def guard(layer: SemanticLayer) -> SqlGuard:
-    return SqlGuard(SqlGuardConfig(allowed_aggregates=layer.aggregate_atoms()))
+    return guard_from_semantic_layer(layer)
 
 
 # ----------------------------------------------------------------- happy path

@@ -33,6 +33,26 @@ models:
       - dbt_utils.unique_combination_of_columns:
           combination_of_columns: [event_date, channel]
 
+  - name: spend_and_orders
+    description: >
+      Grain: one row per (event_date, campaign_name) of spend, plus one row per order.
+      Exists so that cost per distinct customer can be computed at any grain.
+    columns:
+      - name: row_type
+        tests:
+          - not_null
+          - accepted_values: {values: [spend, order]}
+      - name: event_date
+        tests: [not_null]
+      - name: campaign_name
+        tests: [not_null]
+      - name: channel
+        tests: [not_null]
+      - name: spend_usd
+        tests: [not_null]
+      - name: transaction_id
+        tests: [unique]
+
   - name: customer_ltv
     description: "Grain: customer_id. First-touch acquisition attribution."
     columns:

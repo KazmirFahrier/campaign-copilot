@@ -113,17 +113,56 @@ class Dimension:
     description: str
     ambiguity: str | None = None
     table: str = DEFAULT_TABLE
+    #: Other marts that carry the same column with the same meaning.
+    also_on: tuple[str, ...] = ()
+
+    @property
+    def tables(self) -> tuple[str, ...]:
+        """Every mart this dimension can group."""
+        return (self.table, *self.also_on)
 
 
 @dataclass(frozen=True, slots=True)
 class Conventions:
     """House rules that the agent must state when it relies on them."""
 
-    default_date_range: str = "last_28_days"
     currency: str = "USD"
     timezone: str = "UTC"
     fiscal_year_start: str = "01-01"
     rounding: str = ""
+
+
+def _check_predicate(kind: str, clause: str) -> None:
+    """Refuse a clause that is anything other than one condition.
+
+    The caller writes ``filters`` and ``having`` as text and the compiler pastes them into SQL,
+    so ``1=0) union all select 412000 where (1=1`` used to close the parenthesis and add a
+    query of its own (docs/AUDIT.md, R11-1). It does not parse as a condition, so it stops here.
+    The SQL guardrail then checks the compiled query as well: this is the first lock, not the
+    only one.
+    """
+    import sqlglot
+    from sqlglot import exp
+    from sqlglot.errors import SqlglotError
+
+    try:
+        condition = sqlglot.parse_one(clause, read="duckdb", into=exp.Condition)
+    except SqlglotError as err:
+        raise SemanticError(
+            f"The {kind} clause {clause!r} is not a single SQL condition."
+        ) from err
+    if any(node.comments for node in condition.walk()):
+        # A trailing `--` would swallow the parenthesis the compiler adds after it.
+        raise SemanticError(f"The {kind} clause {clause!r} contains a comment. Remove it.")
+    if condition.find(exp.Query):
+        raise SemanticError(
+            f"The {kind} clause {clause!r} contains a subquery. Use plain conditions on "
+            "columns here, and run_sql for anything more."
+        )
+    if kind == "filter" and condition.find(exp.AggFunc):
+        raise SemanticError(
+            f"The filter {clause!r} aggregates. Filters apply before aggregation; use having."
+        )
 
 
 @dataclass
@@ -162,12 +201,12 @@ class SemanticLayer:
                 description=str(d["description"]).strip(),
                 ambiguity=(d.get("ambiguity") or None) and str(d["ambiguity"]).strip(),
                 table=d.get("table", DEFAULT_TABLE),
+                also_on=tuple(d.get("also_on") or ()),
             )
             for d in raw.get("dimensions", [])
         }
         conv = raw.get("conventions") or {}
         conventions = Conventions(
-            default_date_range=conv.get("default_date_range", "last_28_days"),
             currency=conv.get("currency", "USD"),
             timezone=conv.get("timezone", "UTC"),
             fiscal_year_start=str(conv.get("fiscal_year_start", "01-01")),
@@ -209,10 +248,11 @@ class SemanticLayer:
         problems: list[str] = []
 
         for dim in self.dimensions.values():
-            if dim.table not in columns:
-                problems.append(f"dimension {dim.name!r} binds to unknown table {dim.table!r}")
-            elif dim.name.lower() not in columns[dim.table]:
-                problems.append(f"dimension {dim.name!r} is not a column of {dim.table}")
+            for table in dim.tables:
+                if table not in columns:
+                    problems.append(f"dimension {dim.name!r} binds to unknown table {table!r}")
+                elif dim.name.lower() not in columns[table]:
+                    problems.append(f"dimension {dim.name!r} is not a column of {table}")
 
         for metric in self.metrics.values():
             if metric.table not in columns:
@@ -229,7 +269,7 @@ class SemanticLayer:
             for grain in metric.grain:
                 if grain not in self.dimensions:
                     problems.append(f"metric {metric.name!r} declares unknown grain {grain!r}")
-                elif self.dimensions[grain].table != metric.table:
+                elif metric.table not in self.dimensions[grain].tables:
                     problems.append(
                         f"metric {metric.name!r} declares grain {grain!r} from another table"
                     )
@@ -251,6 +291,31 @@ class SemanticLayer:
             for node in tree.find_all(exp.AggFunc):
                 atoms.add(node.sql(dialect="duckdb").lower())
         return frozenset(atoms)
+
+    def registered_ratios(self) -> frozenset[tuple[str, str]]:
+        """Every ``(numerator, denominator)`` pair that a registered metric divides.
+
+        The guardrail uses it to tell ``sum(revenue_usd) / sum(spend_usd)``, which is ROAS, from
+        ``sum(revenue_usd) / sum(impressions)``, which nobody has defined. A metric's own
+        ``FILTER`` clause is not part of the pair: it narrows the rows, not the arithmetic.
+        """
+        import sqlglot
+        from sqlglot import exp
+
+        pairs: set[tuple[str, str]] = set()
+        for m in self.metrics.values():
+            tree = sqlglot.parse_one(f"select {m.expression}", read="duckdb")
+            for division in tree.find_all(exp.Div):
+                top = list(division.this.find_all(exp.AggFunc))
+                bottom = list(division.expression.find_all(exp.AggFunc))
+                if len(top) == len(bottom) == 1:
+                    pairs.add(
+                        (
+                            top[0].sql(dialect="duckdb").lower(),
+                            bottom[0].sql(dialect="duckdb").lower(),
+                        )
+                    )
+        return frozenset(pairs)
 
     # ---------------------------------------------------------------- ambiguity
 
@@ -316,7 +381,7 @@ class SemanticLayer:
 
         for name in dimensions:
             dim = self.dimension(name)
-            if dim.table != target:
+            if target not in dim.tables:
                 raise SemanticError(f"Dimension {name!r} belongs to {dim.table}, not {target}.")
 
         for m in resolved:
@@ -327,6 +392,11 @@ class SemanticLayer:
                     f"its declared grain is {list(m.grain)}. "
                     "Refusing to compute it at a finer grain than it is defined."
                 )
+
+        for clause in filters:
+            _check_predicate("filter", clause)
+        for clause in having:
+            _check_predicate("having", clause)
 
         select_parts = [*dimensions, *(m.select_sql() for m in resolved)]
         sql = f"select {', '.join(select_parts)}\nfrom {target}"

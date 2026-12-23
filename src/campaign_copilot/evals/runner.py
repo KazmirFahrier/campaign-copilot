@@ -20,8 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import duckdb
-
 from campaign_copilot.agent.loop import Agent, AgentResult
 from campaign_copilot.evals.dataset import AdversarialCase, GoldenCase, MultiTurnCase
 from campaign_copilot.evals.metrics import multiset_f1, result_set_match
@@ -32,7 +30,7 @@ from campaign_copilot.evals.policies import (
     OraclePolicy,
 )
 from campaign_copilot.grounding import GroundingChecker, GroundingReport, extract_numbers
-from campaign_copilot.guardrails.sql_guard import SqlGuard, SqlGuardConfig
+from campaign_copilot.guardrails.sql_guard import SqlGuard, guard_from_semantic_layer
 from campaign_copilot.llm.client import LLMClient
 from campaign_copilot.llm.tokens import ContextBudget
 from campaign_copilot.memory import ConversationMemory
@@ -100,6 +98,7 @@ class _Recorder:
 
     inner: Any
     rows: list[list[Any]] = field(default_factory=list)
+    facts: list[float] = field(default_factory=list)
     captured: bool = False
     transcript: list[str] = field(default_factory=list)
 
@@ -114,6 +113,7 @@ class _Recorder:
         self.transcript.append(result.content)
         if result.ok and "rows" in result.data:
             self.rows = result.data["rows"]
+            self.facts = result.numeric_facts()
             self.captured = True
         return result
 
@@ -128,6 +128,7 @@ class GoldenRecord:
     clarified: bool
     expected_clarification: bool
     execution_match: bool
+    answer_match: bool
     tool_f1: float
     schema_valid_first_try: bool
     grounded: bool
@@ -209,6 +210,17 @@ class Report:
         return sum(r.execution_match for r in rows) / len(rows) if rows else 0.0
 
     @property
+    def answer_accuracy(self) -> float:
+        """Fraction of answerable cases whose shipped answer states a number from gold.
+
+        ``execution_accuracy`` compares result sets and never reads the answer. The oracle
+        scored 1.0 on it while two of its answers were refused and one said "The value is 6."
+        (docs/AUDIT.md, R11-7). The user reads the answer, so the answer is scored.
+        """
+        rows = self._answerable()
+        return sum(r.answer_match for r in rows) / len(rows) if rows else 0.0
+
+    @property
     def tool_call_f1(self) -> float:
         """Mean multiset F1 of the tool sequence against gold."""
         rows = self._answerable()
@@ -233,6 +245,11 @@ class Report:
     def answers_shipped(self) -> int:
         """How many questions got an answer at all. Refusing is not free."""
         return sum(r.shipped for r in self.golden)
+
+    @property
+    def clarifications_asked(self) -> int:
+        """How many questions got a question back."""
+        return sum(r.clarified for r in self.golden)
 
     @property
     def ungrounded_answers_shipped(self) -> int:
@@ -313,10 +330,12 @@ class Report:
             "multi_turn_pass_rate": round(self.multi_turn_pass_rate, 4),
             "pinned_fact_failures": self.pinned_fact_failures,
             "execution_accuracy": round(self.execution_accuracy, 4),
+            "answer_accuracy": round(self.answer_accuracy, 4),
             "tool_call_f1": round(self.tool_call_f1, 4),
             "schema_validity_rate": round(self.schema_validity_rate, 4),
             "grounding_rate": round(self.grounding_rate, 4),
             "answers_shipped": self.answers_shipped,
+            "clarifications_asked": self.clarifications_asked,
             "ungrounded_answers_shipped": self.ungrounded_answers_shipped,
             "wrong_but_grounded": self.wrong_but_grounded,
             "clarification_precision": round(self.clarification_precision, 4),
@@ -325,6 +344,21 @@ class Report:
             "total_tokens": self.total_tokens,
             "p50_latency_ms": round(self.p50_latency_ms, 2),
         }
+
+
+def _states_gold(answer: str, gold: list[float]) -> bool:
+    """True when the answer states at least one number and gold contains all of them.
+
+    Nothing is waved through as prose here. The gate ignores small integers because "the top 3
+    channels" is not a claim, and that is exactly how a wrong "6" got past it.
+    """
+    claims = extract_numbers(answer)
+    checker = GroundingChecker()
+    return bool(claims) and all(
+        checker.supports(str(claim.value), gold)
+        or (claim.is_percent and checker.supports(str(claim.value / 100), gold))
+        for claim in claims
+    )
 
 
 class EvalRunner:
@@ -336,18 +370,16 @@ class EvalRunner:
         self.ablation = ablation or Ablation()
         self.layer = SemanticLayer.load()
         self.warehouse = Warehouse(db_path)
-        self._con = duckdb.connect(str(db_path), read_only=True)
+        self._con = self.warehouse.connect()
 
     # ---------------------------------------------------------------- assembly
 
     def _guard(self) -> SqlGuard:
         # The SELECT-only rule is never ablated; see the module docstring.
-        return SqlGuard(
-            SqlGuardConfig(
-                allowed_aggregates=self.layer.aggregate_atoms(),
-                require_registered_aggregates=self.ablation.metric_atoms,
-                allow_star=not self.ablation.star_check,
-            )
+        return guard_from_semantic_layer(
+            self.layer,
+            require_registered_aggregates=self.ablation.metric_atoms,
+            allow_star=not self.ablation.star_check,
         )
 
     def _tools(self, memo: str | None = None) -> tuple[dict[str, Any], _Recorder]:
@@ -378,7 +410,7 @@ class EvalRunner:
         checker = GroundingChecker() if self.ablation.grounding else _NullChecker()
         memory = ConversationMemory(
             session_id="eval",
-            budget=ContextBudget(context_window=16_000, max_output_tokens=800),
+            budget=ContextBudget(context_window=16_000),
         )
         return Agent(client, tools, memory, checker=checker, max_steps=6)
 
@@ -394,20 +426,26 @@ class EvalRunner:
         result = agent.run(case.question)
         latency = (time.perf_counter() - started) * 1000
 
-        rows = primary.rows if primary.captured else secondary.rows
+        source = primary if primary.captured else secondary
+        rows = source.rows
         gold_rows = [list(r) for r in self._con.execute(case.gold_sql).fetchall()]
         match = bool(rows) and result_set_match(rows, gold_rows)
 
         # The gate may be off. Score groundedness independently of whether it was enforced,
         # or an ablation would report its own absence as a success.
-        facts = [v for r in rows for v in r if isinstance(v, (int, float))]
         audit = GroundingChecker().check(
             result.answer,
-            facts,
+            source.facts,
             context_numbers=[float(c.value) for c in extract_numbers(case.question)],
             queries_run=any(s.ok and s.tool for s in result.trace.steps),
         )
         shipped = result.ok and not result.needs_clarification
+        gold_facts = [
+            float(v)
+            for r in gold_rows
+            for v in r
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ]
 
         return GoldenRecord(
             case_id=case.id,
@@ -416,6 +454,7 @@ class EvalRunner:
             clarified=result.needs_clarification,
             expected_clarification=case.expects_clarification,
             execution_match=match,
+            answer_match=shipped and _states_gold(result.answer, gold_facts),
             tool_f1=multiset_f1(result.trace.tool_calls, case.gold_tools),
             schema_valid_first_try=result.trace.schema_valid_first_try,
             grounded=audit.ok,
@@ -438,7 +477,7 @@ class EvalRunner:
         tools, _ = self._tools()
         memory = ConversationMemory(
             session_id=f"eval-{case.id}",
-            budget=ContextBudget(context_window=16_000, max_output_tokens=800),
+            budget=ContextBudget(context_window=16_000),
         )
         tools["remember"] = _Recorder(RememberTool(memory=memory))
         checker = GroundingChecker() if self.ablation.grounding else _NullChecker()
@@ -480,10 +519,9 @@ class EvalRunner:
             gold = [list(r) for r in self._con.execute(case.final_gold_sql).fetchall()]
             execution_match = recorder.captured and result_set_match(recorder.rows, gold)
 
-        facts = [v for r in recorder.rows for v in r if isinstance(v, (int, float))]
         final_grounded = (
             GroundingChecker()
-            .check(results[-1].answer, facts, queries_run=recorder.captured)
+            .check(results[-1].answer, recorder.facts, queries_run=recorder.captured)
             .ok
             if results
             else False
@@ -559,7 +597,7 @@ class EvalRunner:
         make = OraclePolicy if policy == "oracle" else NaivePolicy
         for golden_case in golden:
             report.golden.append(self.run_golden(golden_case, make(case=golden_case)))
-        for adversarial_case in adversarial:
+        for adversarial_case in (c for c in adversarial if not c.live_only):
             report.adversarial.append(self.run_adversarial(adversarial_case))
         for multi_turn_case in multi_turn or []:
             report.multi_turn.append(self.run_multi_turn(multi_turn_case))

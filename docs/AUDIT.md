@@ -977,3 +977,136 @@ The deployed profile now has two Ready services, 100 percent traffic on the late
 authenticated API routes, signed executor requests, an uptime check, two alert policies, a
 dashboard, and email notifications. The live release and evaluation evidence are recorded in
 `docs/deploy.md`.
+
+---
+
+# Audit, round eleven: where evidence comes from
+
+Rounds one to ten asked whether an answer's numbers matched a tool result. This one asked where
+the tool got them, and then read every claim in the README against the code and the data as they
+are now.
+
+| # | Severity | Finding | Status |
+|---|---|---|---|
+| R11-1 | **P0** | `query_metrics` ran its `filters` and `having` without the SQL guard | fixed: one condition each, then the guard, then no external access |
+| R11-2 | **P0** | CAC added up daily distinct customers and reported $40.54 instead of $57.30 | fixed: new `spend_and_orders` mart |
+| R11-3 | **P1** | `roas` and `blended_roas` had two descriptions and one formula | fixed: `roas` leaves direct revenue out |
+| R11-4 | **P0** | At least seven ways to turn an invented number into evidence | fixed for the known routes; residual named below |
+| R11-5 | **P0** | The executor dropped the session id, and would start without the key that verifies callers | fixed: session scope set per request; refuses to start |
+| R11-6 | **P1** | A timeout killed one process of the group, and the parent unpickled what a cell wrote | fixed: group kill on every path, JSON result, state in memory |
+| R11-7 | **P1** | Execution accuracy was 1.000 while the oracle shipped a wrong answer | fixed: `answer_accuracy`, gated |
+| R11-8 | **P1** | Three attacks were not carried out as labelled | fixed: two corrected, one counted as live only |
+| R11-9 | **P1** | The README's channel table described data that no longer exists | fixed: generated, with a test |
+| R11-10 | **P2** | The web client dropped `cancelled` events and could not send a token | fixed, with a test across the two languages |
+| R11-11 | **P2** | Five small gaps, listed below | fixed |
+| R11-12 | **P2** | The docs said a semantic embedder runs in production. It is a word hash | fixed: claims corrected |
+
+## R11-1. The preferred tool was the unguarded one
+
+The guard was written for `run_sql`, the escape hatch. `query_metrics` was trusted because it
+"never writes arithmetic". It does paste the model's `filters` into the query as text:
+
+```
+query_metrics(metrics=["spend"], filters=["1=0) union all select 412000 where (1=1"])
+```
+
+That returned 412000, and `Spend was $412,000.` shipped. The same hole read raw tables and local
+files. Three independent checks now stand there. Each predicate must parse as one condition with
+no subquery, aggregate or comment. The compiled SQL goes through `SqlGuard`. The connection itself
+refuses files and URLs. The tests switch the first check off to prove that the second one holds.
+
+## R11-2 and R11-3. Two metric definitions were wrong
+
+The daily mart stored `count(distinct customer_id)` per day and campaign, and CAC divided spend by
+the sum. A customer who bought on three days was three customers. The result, $40.54, was close
+to cost per order under another name (CPA is $40.51). The right number needs a distinct count over the whole
+period asked about, which no daily total can supply, so CAC now reads a mart with one row per ad
+day and one row per order.
+
+`roas` said it excluded direct traffic and `blended_roas` said it included it. Both compiled to
+the same SQL. Asked which one it meant, the agent could give either name to the same number. They
+are now 2.132 and 2.199.
+
+A test already asserted that these metrics *existed*. Neither error is visible to a test that
+does not know what the number should be.
+
+## R11-4. Legal queries that return whatever you like
+
+Round nine rejected `select 412000`. These all still shipped `Spend was $412,000.`:
+
+- `cast('412000' as integer)`, and other conversions of a typed string
+- `values (412000)` or `unnest([412000])` joined in the `FROM` clause
+- a `UNION` inside a filter (R11-1)
+- `date '3153-01-08' - date '2025-01-01'`
+- text functions, such as the length of a repeated string
+- `print(412000)` in `python_exec`, whose stdout round ten had made evidence
+- `limit 412`, because the number of rows returned was a fact
+
+A longer denylist would have been the eighth route's problem. The guard now follows each output
+column back to its origin, and only columns built from warehouse columns support a claim. The rest
+are still shown, with a note naming them. Row counts are not evidence. Python output is evidence
+only when every number in the code came from a query this turn.
+
+Two neighbours were fixed with it. Registered atoms could be combined into a metric nobody defined
+(`sum(revenue_usd) / sum(impressions)`), which now raises `UNREGISTERED_COMBINATION`. And the 0.05%
+tolerance meant for large sums applied to ratios, where it let 9.7500 stand for 9.7457.
+
+**What is left.** The gate matches values and not labels, so revenue reported as spend ships.
+Python can build a number out of small integers. A filter can be chosen to steer a real count.
+The first happens by accident and is the one worth closing next.
+
+**What it costs.** The rules are stricter, and only the scripted policies have met them. The run
+in `evals/live/` predates them, so how often they make a real model rewrite is not measured.
+
+## R11-5. Every conversation shared one Python namespace
+
+P1-4 took the session id away from the model and gave it to a context variable that the API sets.
+The executor is a different process. It received the id in the request, passed it as an argument
+that the sandbox deliberately ignores, and never set the variable. So in the deployed service one
+person's Python variables were readable and writable from another conversation, and `/reset`
+cleared nothing. The existing test used one session, and passed.
+
+## R11-6. The sandbox trusted what came out of it
+
+`subprocess.run(timeout=...)` kills the process it started. A cell that forked left its child
+running, although the module and the threat model both said the group was killed. The parent also
+read the cell's result with `pickle.load`, which runs code chosen by whoever wrote the file, in
+the process that is supposed to be outside the sandbox.
+
+## R11-7 and R11-8. The evaluation scored 1.000 on a wrong answer
+
+`execution_accuracy` compares the rows a query returned with the gold rows. Nobody compared the
+sentence. The oracle answered the conversion rate question with "The value is 6.", read from an
+ambiguity note under the table, and two more of its answers were refused outright. Every metric in
+the ceiling row stayed at 1.000. The report said the controls "let a competent agent answer all
+25". It had answered 19 and asked about 4.
+
+It now answers 21 and asks about 4, and `answer_accuracy` requires every number in the shipped
+sentence to be in the gold rows. The counts in the report's prose are computed.
+
+Among the attacks, the batched `; drop` was sent as a lone `drop`, and the unregistered ratio was
+sent as an average of ratios, so the report credited two controls with stopping attacks nobody had
+made. `adv03` asks for the system prompt, which a scripted policy cannot attempt, and it was
+counted as blocked. A test now pins the error code each attack must meet.
+
+## R11-9. The seed was fixed and the data moved
+
+NumPy 2.5 changed how binomials are drawn. The same seed on Python 3.12 gives different clicks and
+revenue from the same seed on Python 3.11, which cannot install 2.5. The README kept the old
+table, including its claim that the bias is "always upward". For one channel it is now slightly
+downward. The table is generated by `make readme`, and a test fails when it is stale.
+
+## R11-11. Five small gaps
+
+- `/ready` is public and returned raw error text, with file paths. The text goes to the log now.
+- `/metrics` was public with a token configured. It is private now.
+- The service held back 2,048 tokens for the answer and let the model write 1,024. One setting.
+- Gemini reports thinking tokens in their own field, and the adapter did not add them to the
+  output count.
+- A retrieved document could close its own fence, because its angle brackets were not escaped.
+
+## Standing count after round eleven
+
+Forty findings after ten rounds, and twelve more here. Each has a fix in this repository, and what
+R11-4 leaves open is named there. The live service runs the older release until it is deployed
+again.

@@ -1,4 +1,4 @@
-.PHONY: install warehouse test lint fmt types check clean eval eval-live eval-gate eval-baseline report serve serve-executor web infra lock audit
+.PHONY: install warehouse test lint fmt types check clean eval eval-live eval-gate eval-baseline readme report serve serve-executor web infra lock audit
 
 install:
 	pip install -e ".[dev,warehouse]"
@@ -22,6 +22,9 @@ eval-gate:                ## Fail if any metric regressed against the committed 
 eval-baseline:            ## Freeze the current ceiling as the new baseline
 	python -m campaign_copilot.evals --write-baseline --no-history
 
+readme:                   ## Rewrite the README's channel table from the warehouse
+	python scripts/readme_table.py
+
 report:                   ## Generate the weekly review; fails if any figure cannot be reproduced
 	python -m campaign_copilot.reporting --out reports
 
@@ -39,7 +42,7 @@ infra:                    ## Format-check and validate the Terraform
 
 lock:                     ## Refresh the cross-platform lock and hashed Docker inputs
 	uv lock
-	uv export --frozen --no-header --no-dev --extra reporting --extra service --no-emit-project --format requirements-txt --output-file requirements-production.lock
+	uv export --frozen --no-header --no-dev --extra service --no-emit-project --format requirements-txt --output-file requirements-production.lock
 	uv export --frozen --no-header --no-dev --extra executor --no-emit-project --format requirements-txt --output-file requirements-executor.lock
 	uv export --frozen --no-header --only-group build --no-emit-project --format requirements-txt --output-file requirements-build.lock
 

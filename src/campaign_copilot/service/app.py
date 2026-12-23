@@ -43,7 +43,7 @@ from pydantic import BaseModel, Field
 
 from campaign_copilot.agent.loop import Agent
 from campaign_copilot.grounding import GroundingChecker
-from campaign_copilot.guardrails.sql_guard import SqlGuard, SqlGuardConfig
+from campaign_copilot.guardrails.sql_guard import guard_from_semantic_layer
 from campaign_copilot.llm.client import AnthropicClient, GeminiClient, LLMClient, OpenAIClient
 from campaign_copilot.llm.tokens import ContextBudget
 from campaign_copilot.memory import ConversationMemory
@@ -122,6 +122,11 @@ class Settings:
     context_window: int = field(
         default_factory=lambda: int(os.getenv("CC_CONTEXT_WINDOW", "180000"))
     )
+    #: One number for both sides of the budget: what is held back from the prompt, and what the
+    #: model may write. They were 2,048 and 1,024.
+    max_output_tokens: int = field(
+        default_factory=lambda: int(os.getenv("CC_MAX_OUTPUT_TOKENS", "1024"))
+    )
     max_sessions: int = field(default_factory=lambda: int(os.getenv("CC_MAX_SESSIONS", "512")))
     environment: str = field(default_factory=lambda: os.getenv("CC_ENVIRONMENT", "development"))
     release: str = field(default_factory=lambda: os.getenv("CC_RELEASE", "dev"))
@@ -139,8 +144,14 @@ class Settings:
 
     def __post_init__(self) -> None:
         """Reject unsafe production configurations before traffic reaches the process."""
-        if self.max_steps < 1 or self.max_sessions < 1 or self.max_concurrent_requests < 1:
-            raise ValueError("Step, session, and concurrency limits must all be positive.")
+        limits = (
+            self.max_steps,
+            self.max_sessions,
+            self.max_concurrent_requests,
+            self.max_output_tokens,
+        )
+        if min(limits) < 1:
+            raise ValueError("Step, session, concurrency, and output limits must be positive.")
         if self.environment not in {"development", "test", "production"}:
             raise ValueError(
                 "CC_ENVIRONMENT must be development, test, or production; unknown values "
@@ -303,7 +314,7 @@ def build_tools(settings: Settings) -> dict[str, Any]:
     """Assemble the tool registry, choosing the local or the remote sandbox."""
     layer = SemanticLayer.load()
     warehouse = Warehouse(settings.warehouse_path)
-    guard = SqlGuard(SqlGuardConfig(allowed_aggregates=layer.aggregate_atoms()))
+    guard = guard_from_semantic_layer(layer)
 
     if settings.executor_url:
         from campaign_copilot.service.request_auth import RequestSigner
@@ -365,7 +376,10 @@ def create_app(
     def new_memory(session_id: str) -> ConversationMemory:
         return ConversationMemory(
             session_id=session_id,
-            budget=ContextBudget(context_window=config.context_window, max_output_tokens=2048),
+            budget=ContextBudget(
+                context_window=config.context_window,
+                max_output_tokens=config.max_output_tokens,
+            ),
         )
 
     sessions = SessionStore(new_memory, max_sessions=config.max_sessions)
@@ -389,7 +403,8 @@ def create_app(
         token = request_id.set(rid)
         started = time.perf_counter()
         try:
-            if request.url.path.startswith("/v1/") and config.api_bearer_token:
+            private = request.url.path.startswith("/v1/") or request.url.path == "/metrics"
+            if private and config.api_bearer_token:
                 supplied = request.headers.get("Authorization", "")
                 scheme, separator, credential = supplied.partition(" ")
                 authenticated = (
@@ -433,13 +448,18 @@ def create_app(
     @app.get("/ready")
     @app.get("/readyz", include_in_schema=False)
     def ready() -> JSONResponse:
-        """Readiness. The warehouse must answer; the executor, if configured, must answer."""
+        """Readiness. The warehouse must answer; the executor, if configured, must answer.
+
+        This route is public, because a load balancer cannot hold a token. It says which
+        dependency is down and leaves the reason, with its paths and hostnames, to the log.
+        """
         checks: dict[str, str] = {}
         try:
             Warehouse(config.warehouse_path).execute("select 1")
             checks["warehouse"] = "ok"
-        except Exception as err:
-            checks["warehouse"] = f"error: {err}"
+        except Exception:
+            logger.exception("readiness: warehouse check failed")
+            checks["warehouse"] = "error"
 
         if config.executor_url:
             import httpx
@@ -459,8 +479,9 @@ def create_app(
                 )
                 response.raise_for_status()
                 checks["executor"] = "ok"
-            except Exception as err:
-                checks["executor"] = f"error: {err}"
+            except Exception:
+                logger.exception("readiness: executor check failed")
+                checks["executor"] = "error"
 
         ready = all(v == "ok" for v in checks.values())
         return JSONResponse(
@@ -469,7 +490,10 @@ def create_app(
 
     @app.get("/metrics")
     def read_metrics() -> dict[str, Any]:
-        """Counters. `ungrounded_blocked` at zero forever means the gate is off."""
+        """Counters. `ungrounded_blocked` at zero forever means the gate is off.
+
+        Behind the bearer token when one is configured: usage is nobody else's business.
+        """
         return metrics.snapshot()
 
     @app.get("/v1/info")

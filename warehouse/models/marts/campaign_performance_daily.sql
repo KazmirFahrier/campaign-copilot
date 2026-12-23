@@ -5,6 +5,10 @@
 -- The join is a FULL OUTER JOIN on purpose. Spend exists on days a campaign served but
 -- drove no sessions; '(direct)' sessions exist with no spend at all. An inner join here
 -- is the single most common way agency dashboards silently under-report blended ROAS.
+--
+-- purchasing_customers is a DISTINCT count within one campaign and day. Do not add it up: a
+-- customer who buys on three days is in three rows. No registered metric uses it. For cost per
+-- customer over a period, see spend_and_orders.
 
 with spend as (
     select event_date, campaign_name, channel,

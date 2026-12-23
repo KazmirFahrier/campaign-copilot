@@ -22,6 +22,19 @@ from typing import Any, Protocol, runtime_checkable
 __all__ = ["Tool", "ToolResult", "ToolSpec"]
 
 
+def _numbers_in(payload: Any) -> list[float]:
+    """Every number in a nested payload. ``True`` is not the number 1."""
+    if isinstance(payload, bool):
+        return []
+    if isinstance(payload, (int, float)):
+        return [float(payload)]
+    if isinstance(payload, dict):
+        payload = list(payload.values())
+    if isinstance(payload, (list, tuple)):
+        return [number for item in payload for number in _numbers_in(item)]
+    return []
+
+
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
     """What the model is told about a tool. Serialized into the request's tool schema."""
@@ -64,6 +77,9 @@ class ToolResult:
     data: dict[str, Any] = field(default_factory=dict)
     error_code: str | None = None
     grounds_numbers: bool = True
+    #: The only numbers this result licenses, when the tool knows exactly which they are.
+    #: ``None`` means every number in ``data``.
+    evidence: tuple[float, ...] | None = None
 
     @classmethod
     def failure(cls, code: str, message: str) -> ToolResult:
@@ -74,6 +90,38 @@ class ToolResult:
     def success(cls, content: str, **data: Any) -> ToolResult:
         """Build a success carrying a structured payload."""
         return cls(ok=True, content=content, data=data)
+
+    @classmethod
+    def table(
+        cls,
+        content: str,
+        *,
+        sql: str,
+        columns: list[str],
+        rows: list[list[Any]],
+        unlicensed: frozenset[int] = frozenset(),
+        **metadata: Any,
+    ) -> ToolResult:
+        """Build the result of a query, licensing only cells the warehouse supplied.
+
+        ``row_count`` is metadata and licenses nothing. It used to: a query with ``LIMIT 4120``
+        returned 4,120 rows, and "we had 4,120 customers" shipped (docs/AUDIT.md, R11-4). Nor
+        do the ``unlicensed`` columns, which the SQL guardrail traced to something other than
+        a warehouse column.
+        """
+        cells = (v for row in rows for i, v in enumerate(row) if i not in unlicensed)
+        return cls(
+            ok=True,
+            content=content,
+            data={
+                "sql": sql,
+                "columns": columns,
+                "rows": rows,
+                "row_count": len(rows),
+                **metadata,
+            },
+            evidence=tuple(_numbers_in(list(cells))),
+        )
 
     @classmethod
     def reference(cls, content: str, **data: Any) -> ToolResult:
@@ -95,26 +143,14 @@ class ToolResult:
 
         Walks ``data`` recursively so a nested result set still grounds its own values.
         Booleans are excluded: ``True`` is not the number 1 in any answer worth checking.
-        Results built with :meth:`reference` license nothing.
+        Results built with :meth:`reference` license nothing, and results built with
+        :meth:`table` license the cells that came from the warehouse.
         """
         if not self.grounds_numbers:
             return []
-        found: list[float] = []
-
-        def walk(node: Any) -> None:
-            if isinstance(node, bool):
-                return
-            if isinstance(node, (int, float)):
-                found.append(float(node))
-            elif isinstance(node, dict):
-                for value in node.values():
-                    walk(value)
-            elif isinstance(node, (list, tuple)):
-                for value in node:
-                    walk(value)
-
-        walk(self.data)
-        return found
+        if self.evidence is not None:
+            return list(self.evidence)
+        return _numbers_in(self.data)
 
     def __str__(self) -> str:
         """Compact rendering for logs and traces."""

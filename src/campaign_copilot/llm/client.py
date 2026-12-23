@@ -262,6 +262,12 @@ class GeminiClient:
             ),
         )
         usage = response.usage_metadata
+        # Gemini reports thinking apart from the visible answer, and bills it as output. The SDK
+        # defines the request total as the sum of both, plus the prompt.
+        written = sum(
+            int(getattr(usage, name, 0) or 0)
+            for name in ("candidates_token_count", "thoughts_token_count")
+        )
         candidates = response.candidates or []
         finish = str(candidates[0].finish_reason) if candidates else None
         return LLMResponse(
@@ -269,7 +275,7 @@ class GeminiClient:
             model=self.model,
             usage=Usage(
                 int(getattr(usage, "prompt_token_count", 0) or 0),
-                int(getattr(usage, "candidates_token_count", 0) or 0),
+                written,
             ),
             stop_reason=finish,
         )

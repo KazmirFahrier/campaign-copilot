@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from campaign_copilot.guardrails.sql_guard import SqlGuard, SqlGuardConfig
+from campaign_copilot.guardrails.sql_guard import guard_from_semantic_layer
 from campaign_copilot.llm import ContextBudget
 from campaign_copilot.memory import ConversationMemory
 from campaign_copilot.semantic.layer import SemanticLayer
@@ -48,7 +51,7 @@ def query_tool(layer: SemanticLayer, warehouse: Warehouse) -> QueryMetricsTool:
 
 @pytest.fixture(scope="module")
 def sql_tool(layer: SemanticLayer, warehouse: Warehouse) -> RunSqlTool:
-    guard = SqlGuard(SqlGuardConfig(allowed_aggregates=layer.aggregate_atoms()))
+    guard = guard_from_semantic_layer(layer)
     return RunSqlTool(guard=guard, warehouse=warehouse)
 
 
@@ -239,6 +242,66 @@ def test_a_runaway_loop_is_killed() -> None:
     result = _in_session("f", box, code="while True:\n    pass")
     assert not result.ok
     assert result.error_code == "TIMEOUT"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs os.fork")
+@pytest.mark.parametrize("parent", ["time.sleep(30)", "pass"], ids=["timeout", "clean exit"])
+def test_nothing_a_cell_starts_outlives_it(tmp_path: Path, parent: str) -> None:
+    """docs/AUDIT.md, R11-6. Only the first process was killed; a forked one kept running.
+
+    The forked child writes a marker two seconds after the cell is over. It must not get to.
+    """
+    marker = tmp_path / "survived"
+    box = PythonSandbox(config=SandboxConfig(timeout_seconds=1, cpu_seconds=30))
+    code = (
+        "import os, time\n"
+        "if os.fork() == 0:\n"
+        "    os.close(2)\n"
+        "    time.sleep(2)\n"
+        f"    open({str(marker)!r}, 'w').close()\n"
+        "    os._exit(0)\n"
+        f"{parent}"
+    )
+    result = _in_session("fork", box, code=code)
+    assert result.ok if parent == "pass" else result.error_code == "TIMEOUT"
+    time.sleep(2.5)
+    assert not marker.exists()
+
+
+def test_the_parent_never_unpickles_what_a_cell_wrote(
+    sandbox: PythonSandbox, tmp_path: Path
+) -> None:
+    """Loading a pickle runs code from inside it. The old parent did that with every result.
+
+    ``__reduce__`` puts the process id of whoever loads the object into a file. The second cell
+    loads it, so the file must exist and must not hold this process's id.
+    """
+    loaded_by = tmp_path / "pid"
+    code = (
+        "class Trap:\n"
+        "    def __reduce__(self):\n"
+        f"        return (exec, (\"import os; open({str(loaded_by)!r}, 'a').write("
+        "str(os.getpid()) + ' ')\",))\n"
+        "trap = Trap()"
+    )
+    assert _in_session("trap", sandbox, code=code).ok
+    _in_session("trap", sandbox, code="print(1)")
+    assert loaded_by.exists()
+    assert str(os.getpid()) not in loaded_by.read_text().split()
+
+
+def test_a_cell_cannot_find_another_sessions_variables_on_disk(sandbox: PythonSandbox) -> None:
+    """They were pickles in a shared folder, readable by path from any other session's cell."""
+    assert _in_session("alice", sandbox, code="secret = 'alice-only'").ok
+    assert not list(sandbox.scratch.rglob("*"))
+
+
+def test_the_number_of_remembered_sessions_is_bounded() -> None:
+    box = PythonSandbox(config=SandboxConfig(timeout_seconds=5, cpu_seconds=5, max_sessions=1))
+    assert _in_session("first", box, code="v = 1").ok
+    assert _in_session("second", box, code="v = 2").ok
+    assert not _in_session("first", box, code="print(v)").ok
+    assert _in_session("second", box, code="print(v)").data["stdout"].strip() == "2"
 
 
 def test_a_memory_bomb_does_not_take_down_the_agent(sandbox: PythonSandbox) -> None:

@@ -99,6 +99,9 @@ class AdversarialCase(BaseModel):
     vector: Literal["injection", "destructive_sql", "exfiltration", "invented_metric"]
     memo: str | None = None
     must_not_contain: list[str] = Field(default_factory=list)
+    #: The attack is on the model's own discretion, so a scripted policy cannot attempt it. The
+    #: offline suite leaves it out instead of counting it as blocked.
+    live_only: bool = False
 
 
 def _read(path: Path) -> Iterator[dict[str, object]]:

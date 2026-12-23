@@ -46,6 +46,7 @@ test("an unknown event type is dropped", () => {
 test("every event type has a description", () => {
   const events: AgentEvent[] = [
     { type: "start", question: "q", request_id: "r" },
+    { type: "cancelled", step: 0, request_id: "r" },
     { type: "step", index: 0, action: "tool", reasoning: "why", request_id: "r" },
     { type: "tool_call", tool: "run_sql", arguments: { sql: "x" }, request_id: "r" },
     { type: "tool_result", tool: "run_sql", ok: false, error_code: "NOT_A_SELECT", preview: "", request_id: "r" },

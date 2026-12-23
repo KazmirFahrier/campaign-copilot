@@ -29,7 +29,9 @@ means almost nothing, and an interviewer should be able to tell the difference.
 
 ### SQL: `guardrails/sql_guard.py`
 
-Static analysis on the parsed AST, not on the string.
+Static analysis on the parsed AST, not on the string. Both SQL tools use it: `run_sql` on what
+the model wrote, and `query_metrics` on what the semantic layer compiled, because the `filters`
+and `having` inside that are also text the model wrote.
 
 | Attack | Control | Test |
 |---|---|---|
@@ -38,12 +40,16 @@ Static analysis on the parsed AST, not on the string.
 | `dRoP` behind `/**/` | Parsing, not case-folded substring search | `test_comment_obfuscated_ddl_does_not_slip_through` |
 | `ATTACH 'evil.db'`, `INSTALL httpfs` | Non-SELECT node types rejected | parametrized |
 | `read_csv('/etc/passwd')` | Table-function denylist | `test_filesystem_function_is_rejected` |
+| A `filter` that closes its bracket and adds a `UNION` | Each predicate must parse as one condition | `test_a_predicate_must_be_one_condition` |
 | Reading un-exposed tables | Table allowlist, CTE-aware | `test_unknown_table_is_rejected` |
 | Unbounded scan | `LIMIT` injected and clamped | `test_excessive_limit_is_clamped` |
 | **Invented arithmetic** | Aggregates ⊆ registered metric atoms | `test_average_of_a_ratio_is_rejected` |
+| **Invented metrics** | Ratios of atoms ⊆ registered metrics | `test_registered_atoms_do_not_make_a_registered_metric` |
+| **Invented data** | Columns the model authored license no claim | `test_an_invented_number_never_ships` |
 
-Second line of defence: the DuckDB connection is opened `read_only=True`. The guardrail
-should never be the only thing standing between an agent and a `DROP`.
+Second line of defence: the DuckDB connection is opened `read_only=True` with
+`enable_external_access=false`, so DuckDB itself refuses to write, and to read a file or a URL.
+The guardrail should never be the only thing standing between an agent and a `DROP`.
 
 **Known gap.** The allowlist is checked against the parsed table name. A view created
 outside this system that selects from a forbidden table would be reachable if the view
@@ -63,17 +69,21 @@ What the module actually buys:
 
 | Failure | Control |
 |---|---|
-| `while True: pass` | Wall-clock timeout + `RLIMIT_CPU`, killed by process group |
+| `while True: pass` | Wall-clock timeout + `RLIMIT_CPU` |
 | `bytearray(10**10)` | `RLIMIT_AS` |
-| Fork bomb | `os.setsid()` + group kill |
+| A forked child that outlives the cell | Own process group, killed whole on every exit path |
+| A result that runs code when the parent reads it | JSON result; the parent never unpickles |
+| One session reading another's variables | State kept in the parent's memory, per session id |
 | Filling the disk | `RLIMIT_FSIZE` |
 | Accidental `requests.get(...)` | `socket.socket` rebound to raise |
 | Accidental `subprocess.run(...)` | `subprocess.Popen` rebound to raise |
 | 40 MB of `print` | Output truncated at `max_output_bytes` |
 
 What it does **not** buy: any of the above against someone who knows the code exists.
-`importlib.reload(socket)` restores the socket module in one line. The rebinding stops
-the reflex, not the adversary.
+`importlib.reload(socket)` restores the socket module in one line. A forked child that calls
+`os.setsid()` leaves the process group and survives the kill. Two cells running at the same moment
+share a user id, so one can read the other's working directory. The rebinding stops the reflex,
+not the adversary.
 
 **The real boundary is the deployed service.** `python_exec` runs in a separate `executor`
 service (`deploy/Dockerfile.executor`, `deploy/terraform/main.tf`) with:
@@ -85,7 +95,8 @@ service (`deploy/Dockerfile.executor`, `deploy/terraform/main.tf`) with:
 - a routable Cloud Run endpoint whose `/exec` and `/reset` routes require a fresh Ed25519
   signature from the API. The signature binds the timestamp, nonce, method, path, and body
   digest; stale, modified, unsigned, and replayed requests are rejected. Only the API can read
-  the private key from Secret Manager, while the executor receives the public key only;
+  the private key from Secret Manager, while the executor receives the public key only, and a
+  deployed executor without that key refuses to start;
 - no mounted application secret or warehouse and an isolated scratch filesystem. Cloud Run's
   platform filesystem is ephemeral, not read only, so the design does not claim otherwise;
 - a dedicated service identity with no IAM role bindings. Cloud Run still exposes platform
@@ -112,12 +123,19 @@ detector — a blocker. `grounding_rate` has a target of 1.00 because it is enfo
 Relaxations, each a rule rather than a fudge:
 
 - **Rounding** at the claim's own stated precision (9.70 is grounded by 9.7013).
+- **A 0.05% tolerance for facts of 1,000 or more**, so "$412,300" is grounded by 412,345.67.
+  Smaller facts get rounding only. The tolerance used to apply to ratios too, where it let
+  9.7500 stand for 9.7457.
 - **Scale**, so "3.8%" is grounded by 0.038 — *and the precision rescales with it*, or
   a 3.8% claim would be grounded by a fact of 0.052.
 - **Question numbers are never evidence.** A leading question cannot launder a supplied value
   into a grounded answer. The model must query it independently or omit it.
 - **Written number phrases are blocked.** Phrases such as "nine point seven" cannot bypass the
   digit extractor and must be regenerated after a supporting query.
+
+The gate matches values. It does not know what a value is called, so revenue reported as spend
+passes. That, small integers, and arithmetic a cell builds out of small integers are the three
+known ways past it.
 
 Small integers (0–12) and years (1990–2100) are treated as prose. This is a real hole:
 an agent could state "we ran 7 campaigns" without checking. Closing it requires
@@ -133,8 +151,8 @@ Four layers, in descending order of how much each actually contributes:
 
 1. **Wrapping.** Untrusted chunks are fenced in `<untrusted_document id="...">` and the
    block is prefaced with a notice that its contents are data, never instruction. The id is
-   carried in both the open and close tags, so a model echoing the delimiter cannot forge a
-   new block. This is the control that does most of the work and never fails open.
+   carried in both the open and close tags, and angle brackets inside the text are escaped, so
+   a document cannot close its own fence. This is the control that does most of the work and never fails open.
 2. **The `Step` schema.** A persuaded model still has to serialize its intent into a
    validated object whose `action` and payload must agree. Free-text compliance is not an
    available move.

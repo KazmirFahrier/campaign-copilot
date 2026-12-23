@@ -1,7 +1,10 @@
 """Child process entry point for :class:`campaign_copilot.tools.python_exec.PythonSandbox`.
 
-Runs in an isolated interpreter (``python -I``) under rlimits set by the parent's
-``preexec_fn``. Never imported by the parent; invoked as a script.
+Runs in an isolated interpreter (``python -I``) under rlimits it applies to itself. Never
+imported by the parent; invoked as a script with a working directory that holds ``code.py`` and,
+from the second cell on, ``namespace.pkl``. It leaves ``result.json`` and a new
+``namespace.pkl`` behind. The parent reads the first as data and never unpickles the second:
+loading a pickle runs whatever its author put in it, and here the author is the cell.
 
 The network neutralization below is best-effort and bypassable by design-aware code
 (``importlib.reload(socket)`` defeats it). It exists to stop the agent from *accidentally*
@@ -15,6 +18,7 @@ from __future__ import annotations
 import builtins
 import contextlib
 import io
+import json
 import os
 import pickle
 import sys
@@ -75,12 +79,17 @@ def _is_picklable(value: Any) -> bool:
 
 
 def main() -> int:
-    """Execute the payload's code and write the outcome to the result path."""
-    payload_path, result_path = sys.argv[1], sys.argv[2]
-    with open(payload_path, "rb") as handle:
-        payload = pickle.load(handle)
+    """Execute the cell and write its outcome next to it."""
+    work = sys.argv[1]
+    result_path = os.path.join(work, "result.json")
+    namespace_path = os.path.join(work, "namespace.pkl")
+    with open(os.path.join(work, "code.py"), encoding="utf-8") as handle:
+        code = handle.read()
 
-    namespace: dict[str, Any] = dict(payload["namespace"])
+    namespace: dict[str, Any] = {}
+    if os.path.exists(namespace_path):
+        with open(namespace_path, "rb") as pickled:
+            namespace = pickle.load(pickled)
     namespace.setdefault("__name__", "__cell__")
 
     _apply_limits()
@@ -90,7 +99,7 @@ def main() -> int:
     error: str | None = None
     try:
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stdout):
-            exec(compile(payload["code"], "<cell>", "exec"), namespace)
+            exec(compile(code, "<cell>", "exec"), namespace)
     except BaseException:
         error = traceback.format_exc(limit=5)
 
@@ -104,12 +113,15 @@ def main() -> int:
         else:
             dropped.append(key)
 
-    with open(result_path, "wb") as handle:
-        pickle.dump(
+    if error is None:
+        with open(namespace_path, "wb") as pickled:
+            pickle.dump(survivors, pickled)
+    with open(result_path, "w", encoding="utf-8") as handle:
+        json.dump(
             {
                 "stdout": stdout.getvalue(),
-                "namespace": survivors,
-                "dropped": dropped,
+                "variables": sorted(survivors),
+                "dropped": sorted(dropped),
                 "error": error,
             },
             handle,

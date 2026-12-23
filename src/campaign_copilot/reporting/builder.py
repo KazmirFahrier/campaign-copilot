@@ -222,7 +222,7 @@ def _narrative(review: WeeklyReview, best: ChannelRow | None) -> str:
         f"Campaign spend was {f['F1'].cite()}, {spend_word} {f['F7'].cite()} "
         f"on the prior week, against revenue of {f['F2'].cite()}, "
         f"{revenue_word} {f['F8'].cite()}.",
-        f"Blended campaign ROAS came in at {f['F3'].cite()} with a cost per acquisition of "
+        f"Campaign ROAS came in at {f['F3'].cite()} with a cost per acquisition of "
         f"{f['F4'].cite()}.",
     ]
     if best is not None:

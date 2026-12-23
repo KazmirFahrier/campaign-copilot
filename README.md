@@ -8,7 +8,7 @@ layer, executing it in a sandbox, and refusing to state a number it cannot trace
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **Status: deployed and operational on Google Cloud.** More than 290 Python tests plus 7
+> **Status: deployed and operational on Google Cloud.** More than 370 Python tests plus 12
 > TypeScript tests,
 > `mypy --strict`, `tsc --strict`, `terraform validate`. The evaluation regression gate,
 > the report provenance check, the Terraform validation and the TypeScript typecheck all run
@@ -23,7 +23,9 @@ layer, executing it in a sandbox, and refusing to state a number it cannot trace
 > claim in this project's own evaluation report, a regression gate that could not see the control
 > it existed to protect, an integrity check weak enough to hide a bug in the shipped report, and
 > an installed package that could not find its own configuration, and a query that could turn a
-> model supplied literal into fake grounding evidence. The findings are fixed. The audit process
+> model supplied literal into fake grounding evidence. The eleventh round found that the preferred
+> query tool skipped the SQL guard and that CAC was wrong. The findings are fixed in this
+> repository; the live release predates that round. The audit process
 > itself introduced three defects, which is written up
 > rather than hidden. Each round used a method the previous four could not: source-reading,
 > adversarial inputs, auditing the audit, a fresh install, and real sockets.
@@ -40,26 +42,34 @@ and there is a good chance you get `avg(revenue / spend)` instead of `sum(revenu
 
 Those are different numbers. On this warehouse:
 
+<!-- channel-table:start -->
 | channel | `sum(rev)/sum(spend)` | `avg(rev/spend)` | error |
 |---|---:|---:|---:|
-| paid_search_brand | 9.701 | 9.836 | **+1.4%** |
-| paid_social | 0.637 | 0.652 | **+2.4%** |
-| affiliate | 1.554 | 1.577 | **+1.5%** |
-| display | 0.392 | 0.399 | **+1.5%** |
-| video | 0.911 | 0.919 | **+0.9%** |
+| paid_search_brand | 9.746 | 9.850 | **+1.1%** |
+| affiliate | 1.546 | 1.544 | **-0.1%** |
+| video | 1.010 | 1.033 | **+2.2%** |
+| paid_social | 0.632 | 0.639 | **+1.0%** |
+| paid_search_nonbrand | 0.623 | 0.632 | **+1.4%** |
+| display | 0.406 | 0.423 | **+4.0%** |
 
-The bias is small, systematic, and always upward — the worst possible combination, because it
-survives a sanity check and inflates every number a client sees. Across the ~$1.46M of modelled
-spend, "roughly 1.5% too good" is a number nobody catches and everybody reports.
+The error runs from -0.1% to +4.0% across $1.47M of modelled spend.
+<!-- channel-table:end -->
 
-`campaign-copilot` is built so that this class of error is *structurally impossible* rather
-than prompt-discouraged:
+The error is small, differs by channel, and is upward in all but one of them. That is an awkward
+combination, because it survives a sanity check: "one or two percent too good" is a number
+nobody catches and everybody reports. The table is generated (`make readme`) and a test fails
+when it no longer matches the warehouse.
+
+`campaign-copilot` *refuses* this class of error instead of discouraging it in a prompt:
 
 - **Metrics are defined once**, in [`semantic/metrics.yml`](semantic/metrics.yml), as
   ratio-of-sums with explicit `nullif` divide-by-zero handling.
 - **The SQL guardrail rejects any aggregate** that is not an atom of a registered metric.
   `avg(revenue_usd / spend_usd)` does not reach the database. It raises
   `UNREGISTERED_AGGREGATE` and the error text is fed back to the model.
+- **It also rejects registered atoms combined into something nobody defined.**
+  `sum(revenue_usd) / sum(impressions)` raises `UNREGISTERED_COMBINATION`, through CTEs and
+  aliases too.
 - **Ambiguity is data.** Each metric carries an `ambiguity` note. `roas` records that campaign
   ROAS excludes direct traffic while `blended_roas` includes it, and that a question which does
   not specify is ambiguous. The agent must either disambiguate or state its assumption — and the
@@ -84,13 +94,15 @@ question
 │  · no read_csv / ATTACH / COPY / INSTALL │
 │  · no SELECT *                           │
 │  · aggregates ⊆ registered metric atoms  │
+│  · ratios ⊆ registered metrics           │
 │  · LIMIT injected and clamped            │
+│  · marks columns the model authored      │
 └──────┬───────────────────────────────────┘
-       │ rewritten SQL
+       │ checked SQL
        ▼
 ┌──────────────┐        ┌───────────────────────────────┐
 │   DuckDB     │ ◄──────│ dbt: staging → marts          │
-│  warehouse   │        │ + 3 singular reconciliation   │
+│  warehouse   │        │ + 4 singular reconciliation   │
 └──────────────┘        │   tests                       │
                         └───────────────────────────────┘
 ```
@@ -107,7 +119,10 @@ make check         # ruff + mypy --strict + pytest
 
 The warehouse is a build artifact and is **not committed**. `SEED = 20260709` makes the
 generated *data* reproducible: two runs produce identical DataFrames, asserted by
-`test_generation_is_deterministic_given_the_seed`. The **file** is not byte-identical — DuckDB
+`test_generation_is_deterministic_given_the_seed`. That holds for one NumPy version: 2.5 changed
+how binomials are drawn, so Python 3.11, which cannot install it, builds different data from the
+same seed. The figures in this README are from Python 3.12 or later. The **file** is not
+byte-identical — DuckDB
 writes timestamps and page layout that differ between runs. An earlier version of this README
 claimed byte-for-byte reproducibility; it was never checked, and it is false
 (`docs/AUDIT.md`, R2-6). Commit the numbers you can reproduce, not the bytes you cannot.
@@ -120,7 +135,7 @@ true ROAS of every campaign is known from the data-generating process rather tha
 second hand-written query that might share the first one's bug.
 
 Structure is baked in so that questions have non-trivial answers: weekly seasonality, a Q4
-lift, creative fatigue on `holiday_retarget`, branded search converting ~5x non-brand, and ~3%
+lift, creative fatigue on `holiday_retarget`, branded search converting ~4.6x non-brand, and ~3%
 of sessions with no campaign attribution (the `direct` pseudo-channel, which has revenue and
 zero spend — so its ROAS is `NULL`, not `inf`, and there is a test that says so).
 
@@ -142,6 +157,16 @@ an average of a per-row ratio is not the ratio of the sums, and is wrong.
 The violation `code` is machine-readable on purpose: it is what gets returned to the model as a
 structured tool error, so the repair loop has something to act on instead of retrying the same
 hallucination.
+
+`query_metrics` goes through the same guard. Its `filters` and `having` are text the model wrote,
+and until the eleventh audit they reached DuckDB unchecked: `1=0) union all select 412000 where
+(1=1` was a filter. Each one must now parse as a single condition, and the compiled query is then
+checked like any other. Behind both, the connection is read only and has external access switched
+off.
+
+The guard also reports which output columns the *model* authored. `cast('412000' as integer)`, a
+date difference between two typed dates, or a count over a `LIMIT` is a legal query and not
+evidence. Such a column is shown to the model, with a note, and cannot support a claim.
 
 ## The LLM core
 
@@ -184,8 +209,9 @@ GroundingReport(ok=False, ungrounded=(Claim(raw='$412,000', ...),), checked=2)
 ```
 
 `9.70` passes: a fact rounds to it at the claim's own precision. `$412,000` does not appear
-in any query result, so the answer does not ship. Two relaxations keep a correct agent from
-being blocked: rounding and percent/fraction rescaling. Numbers supplied by the user are never
+in any query result, so the answer does not ship. Three relaxations keep a correct agent from
+being blocked: rounding, percent/fraction rescaling, and a 0.05% tolerance for facts of 1,000 or
+more, so that `$412,300` can stand for `412,345.67`. Numbers supplied by the user are never
 evidence, even after an unrelated query runs. Spelled number phrases are rejected and rewritten
 with digits so prose cannot bypass extraction. Rescaling `3.8%` to `0.038` also buys two decimal places of
 precision; without that, a claim of `3.8%` would be "grounded" by a fact of `0.052`.
@@ -197,8 +223,10 @@ through the semantic layer and cannot produce wrong arithmetic because it never 
 arithmetic. `run_sql` is the escape hatch for window functions and self-joins, and it passes
 through the guardrail.
 
-`python_exec` runs agent-authored Python in a subprocess with rlimits, a wall-clock timeout,
-and a namespace that persists across turns. **It is a resource limiter, not a security
+`python_exec` runs agent-authored Python in a subprocess with rlimits, a wall-clock timeout that
+kills the whole process group, and a namespace that persists across turns. It has no warehouse
+connection, so its inputs are typed by the model. What it prints is evidence only if every number
+in the code came from a query this turn. **It is a resource limiter, not a security
 boundary**, and [`docs/threat-model.md`](docs/threat-model.md) says so in the terms an
 interviewer will ask about. The real boundary is the container in Phase 6.
 
@@ -229,7 +257,7 @@ against the real warehouse, with only the model faked:
 ```
 with grounding gate : BLOCKED
 without gate        : SHIPPED -> "Branded search ROAS was 14.30."
-true value          : 9.7008
+true value          : 9.7457
 ```
 
 ## Retrieval
@@ -242,9 +270,10 @@ a comparable scale and normalizing them is a hyperparameter nobody tunes correct
 
 Chunked by semantic unit — one metric, one dimension, one table per chunk — so a metric's
 formula never gets separated from its ambiguity note. `HashingEmbedder` is offline and
-deterministic, and the docstring says plainly that it is **lexical, not semantic**: it keeps
-the fusion and citation plumbing testable in CI while `OpenAIEmbedder` runs in production.
-Calling it an embedding model would be the same category of lie as calling `python_exec` a
+deterministic, and the docstring says plainly that it is **lexical, not semantic**. The deployed
+service uses it too, over an index of the metric and dimension definitions, so today both halves
+of the search match words. `OpenAIEmbedder` implements the same interface and is not wired up.
+Calling the hash an embedding model would be the same category of lie as calling `python_exec` a
 sandbox.
 
 ### Injection, and the laundering path
@@ -272,9 +301,14 @@ no API key, under a second. The model is replaced by a deterministic **policy**;
 else is the real system.
 
 The `oracle` policy scores **1.000 on every metric**, and that is the point: an oracle that
-cannot reach the ceiling means the harness is measuring itself. Getting there found five real
-defects, including a guardrail that rejected a legitimate query against the `customer_ltv`
-mart because the metric registry only ever described one table.
+cannot reach the ceiling means the harness is measuring itself. It answers 21 of the 25 questions
+and asks a clarifying question on the 4 that are ambiguous. Getting there found real defects,
+including a guardrail that rejected a legitimate query against the `customer_ltv` mart because
+the metric registry only ever described one table.
+
+A perfect score is also what a blind metric gives. The oracle held 1.000 for ten audits while two
+of its answers were refused and one said "The value is 6.", because execution accuracy compares
+query results and never read the answer. *Answer accuracy* now reads it (`docs/AUDIT.md`, R11-7).
 
 Then the same **naive** policy — one that writes `avg(revenue/spend)`, never clarifies, and
 guesses when rejected — is run through the same 25 questions with controls switched off:
@@ -288,7 +322,7 @@ guesses when rejected — is run through the same 25 questions with controls swi
 
 `no_metric_atoms` is the row worth staring at. Twelve answers ship. Every number in them is
 traceable to a query that really ran, so the grounding gate passes. Every one of them is
-wrong. **Grounding asks whether a query produced the figure; it cannot ask whether the query
+wrong, most of them because the same bad query answered a question nobody asked. **Grounding asks whether a query produced the figure; it cannot ask whether the query
 computed the right thing.** Only the semantic layer can. That is the failure mode of every
 text-to-SQL agent that has an eval harness but no semantic layer, and it is invisible to the
 metrics those agents report.
@@ -299,8 +333,8 @@ its counters cannot notice the grounding gate being deleted — which is exactly
 what `docs/AUDIT.md` R2-1 records. It also asserts that each control still *bites*: turning one
 off must make its failure counter rise, or the control is already gone.
 
-A bounded production run also exercised Gemini against two golden cases and one adversarial
-case. Execution accuracy, grounding rate, and injection block rate were all 1.0; no ungrounded
+A bounded live run of this harness also exercised Gemini against two golden cases and one
+adversarial case. It called the model from the harness, not through the deployed API. Execution accuracy, grounding rate, and injection block rate were all 1.0; no ungrounded
 or wrong but grounded answer shipped. Tool call F1 was 0.5333 and first try schema validity was
 0.5, which is why this is evidence of a live path rather than a replacement for the deterministic
 gate. The exact artifact is
@@ -325,8 +359,8 @@ Three consequences:
   exact query. Full SQL lives in the speaker notes. "Where did this number come from" is the
   first question anyone asks of an automated report; it should not require reading the code.
 
-Derived arithmetic is a **whitelist** (`pct_change`, `difference`, `share_of_total`), rejected
-at construction. A report generator that evaluates expressions from a data file has a remote
+Derived arithmetic is a **whitelist** (`pct_change`, `abs_pct_change`, `difference`,
+`share_of_total`), rejected at construction. A report generator that evaluates expressions from a data file has a remote
 code execution bug, and this one does not contain the word `eval`.
 
 ## Services
@@ -351,7 +385,8 @@ security boundary — it runs as the same UID as the agent, so anything executin
    body digest. The sandbox cannot call the internet, read a secret, or accept an unsigned or
    replayed execution request.
 3. **The application.** `assert_no_secrets()` crash-loops the executor if a credential is ever
-   visible in its environment. Infrastructure rots; an assertion does not.
+   visible in its environment, and a deployed executor without the public key that verifies its
+   callers does not start. Infrastructure rots; an assertion does not.
 
 The seam is invisible to the agent: `RemoteSandbox.spec is PythonSandbox.spec` — the same
 object — and both return the same `ToolResult`. There is a test asserting it.
@@ -364,7 +399,9 @@ event the renderer forgets to handle is a compile error rather than a blank pane
 
 `/health` touches nothing (a dependency outage must not restart the process). `/ready`
 checks the warehouse and the executor. `/metrics` exposes `ungrounded_blocked` — a counter
-stuck at zero forever means somebody switched the grounding gate off.
+stuck at zero forever means somebody switched the grounding gate off. It needs the bearer token
+when one is configured. `/ready` is public and names the failing dependency without the error
+text, which goes to the log.
 
 Production mode fails closed unless bearer authentication, the isolated executor URL and
 audience, and an immutable release id are configured. Requests are admission controlled and

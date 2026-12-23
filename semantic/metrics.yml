@@ -5,8 +5,12 @@ version: 2
 #
 # Every metric the agent is allowed to compute is defined exactly once, here.
 # The agent resolves a metric name to `expression` and is FORBIDDEN from
-# inventing arithmetic. This is enforced in Phase 2 by the SQL guardrail:
-# any aggregate over a fact column that is not a registered metric is rejected.
+# inventing arithmetic. The SQL guardrail enforces it: an aggregate that is not
+# part of a registered metric is rejected, and so is a new combination of two
+# that are.
+#
+# If a rule changes the number, it belongs in `expression`. A rule that is only
+# written in `ambiguity` is one the SQL does not follow.
 #
 # `ambiguity` is not documentation garnish. It is the retrieval payload that
 # lets the agent decide whether to answer or to ask a clarifying question,
@@ -34,15 +38,19 @@ metrics:
 
   - name: roas
     label: ROAS
-    description: Return on ad spend. Revenue divided by media spend.
-    expression: sum(revenue_usd) / nullif(sum(spend_usd), 0)
+    description: >
+      Campaign return on ad spend. Revenue attributed to a campaign, divided by media spend.
+    # The FILTER is the definition. It used to live only in the note below, so this metric and
+    # blended_roas compiled to the same SQL and returned the same number (docs/AUDIT.md, R11-3).
+    # A FILTER rather than a WHERE, so that revenue in the same query keeps its direct rows.
+    expression: >-
+      sum(revenue_usd) filter (where campaign_name <> '(direct)') / nullif(sum(spend_usd), 0)
     grain: [event_date, campaign_name, channel]
     unit: ratio
     ambiguity: >
       Undefined when spend is zero, which is the case for the '(direct)' pseudo-campaign.
-      Campaign-level ROAS EXCLUDES direct traffic; blended_roas INCLUDES it. These two
-      numbers will never match, and a question that does not specify which one is
-      ambiguous. Ask.
+      Campaign ROAS EXCLUDES direct traffic; blended_roas INCLUDES it. These two numbers do
+      not match, and a question that does not specify which one is ambiguous. Ask.
 
   - name: blended_roas
     label: Blended ROAS
@@ -58,15 +66,19 @@ metrics:
 
   - name: cac
     label: Customer Acquisition Cost
-    description: Media spend divided by the number of purchasing customers.
-    expression: sum(spend_usd) / nullif(sum(purchasing_customers), 0)
+    table: main_marts.spend_and_orders
+    description: Media spend divided by the number of distinct purchasing customers.
+    # Distinct over the whole period asked about. Adding up a daily distinct count, as this
+    # did before R11-2, counts a customer once for every day they bought on.
+    expression: sum(spend_usd) / nullif(count(distinct customer_id), 0)
     grain: [event_date, campaign_name, channel]
     unit: usd
     ambiguity: >
-      Counts PURCHASING customers, not NEW customers. A returning buyer is included in
-      the denominator, so this understates true new-customer acquisition cost. For
-      new-customer CAC, join to customer_ltv on first_order_date. If the user says
-      "CAC" without qualification, state which definition you used.
+      Counts PURCHASING customers, not NEW customers. Someone who first bought before the
+      period is still in the denominator, so this understates new-customer acquisition cost,
+      which is not registered. Customers who arrived direct are included. The rows of a
+      breakdown do not add up to the total, because one customer can be in several of them.
+      If the user says "CAC" without qualification, state which definition you used.
 
   - name: cpa
     label: Cost per Acquisition
@@ -75,9 +87,8 @@ metrics:
     grain: [event_date, campaign_name, channel]
     unit: usd
     ambiguity: >
-      Per TRANSACTION, unlike CAC which is per customer. They diverge whenever repeat
-      purchase is non-trivial; in this warehouse the repeat rate is ~30%, so CAC runs
-      roughly 1.4x CPA.
+      Per TRANSACTION, unlike CAC which is per customer. CAC divided by CPA is orders per
+      customer, so CAC is the larger of the two whenever customers come back.
 
   - name: ctr
     label: Click-Through Rate
@@ -146,9 +157,11 @@ metrics:
 dimensions:
   - name: event_date
     type: date
+    also_on: [main_marts.spend_and_orders]
     description: Calendar date of the event, UTC.
   - name: campaign_name
     type: string
+    also_on: [main_marts.spend_and_orders]
     description: >
       Campaign identifier. The literal '(direct)' denotes unattributed traffic and is
       NOT a real campaign.
@@ -157,8 +170,9 @@ dimensions:
       revenue into a campaign ranking. State whether it is in or out.
   - name: channel
     type: string
+    also_on: [main_marts.spend_and_orders]
     description: >
-      Media channel. 'paid_search_brand' is branded search and converts ~5x better than
+      Media channel. 'paid_search_brand' is branded search and converts ~4.6x better than
       'paid_search_nonbrand'.
     ambiguity: >
       Branded clicks largely cannibalise organic demand, so analysts routinely exclude
@@ -175,7 +189,6 @@ dimensions:
     description: The campaign that acquired the customer, fixed at first order.
 
 conventions:
-  default_date_range: last_28_days
   fiscal_year_start: "01-01"
   currency: USD
   timezone: UTC

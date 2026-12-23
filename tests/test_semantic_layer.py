@@ -17,6 +17,7 @@ from campaign_copilot.semantic.layer import (
     SemanticLayer,
     UnknownMetricError,
 )
+from campaign_copilot.tools.sql import Warehouse
 
 WAREHOUSE = Path(__file__).resolve().parents[1] / "warehouse" / "campaign_copilot.duckdb"
 TABLE = "main_marts.campaign_performance_daily"
@@ -31,7 +32,7 @@ def layer() -> SemanticLayer:
 def con() -> duckdb.DuckDBPyConnection:
     if not WAREHOUSE.exists():
         pytest.skip("warehouse not built; run `make warehouse`")
-    return duckdb.connect(str(WAREHOUSE), read_only=True)
+    return Warehouse(WAREHOUSE).connect()
 
 
 # ------------------------------------------------------------------- registry
@@ -159,7 +160,12 @@ def test_the_semantic_layer_keeps_every_promise_it_makes(layer: SemanticLayer, c
                 f"select column_name from duckdb_columns() where table_name = '{table}'"
             ).fetchall()
         ]
-        for table in ("campaign_performance_daily", "customer_ltv", "channel_attribution")
+        for table in (
+            "campaign_performance_daily",
+            "customer_ltv",
+            "channel_attribution",
+            "spend_and_orders",
+        )
     }
     assert layer.validate_against(schema) == []
 
@@ -169,3 +175,41 @@ def test_the_lint_actually_catches_a_broken_layer(layer: SemanticLayer) -> None:
     assert any("is not a column of" in p for p in problems)
     assert any("references unknown column" in p for p in problems)
     assert any("binds to unknown table" in p for p in problems), "the LTV mart is undeclared"
+
+
+# ------------------------------------------------------- definitions that were wrong
+
+
+def test_cac_counts_each_customer_once(
+    layer: SemanticLayer, con: duckdb.DuckDBPyConnection
+) -> None:
+    """docs/AUDIT.md, R11-2. CAC summed a daily distinct count, so a repeat buyer counted again.
+
+    The result was the cost per order-day under another name, 29% below the cost per customer.
+    The two definitions differ by exactly the number of orders a customer places.
+    """
+    (cac,) = con.execute(layer.build_query(["cac"])).fetchone() or (None,)
+    (cpa,) = con.execute(layer.build_query(["cpa"])).fetchone() or (None,)
+    spend, orders, customers = con.execute(
+        "select (select sum(spend_usd) from main_marts.campaign_performance_daily), "
+        "count(*), count(distinct customer_id) from main_staging.stg_transactions"
+    ).fetchone() or (0, 0, 0)
+    assert orders > customers
+    assert cac == pytest.approx(float(spend) / customers)
+    assert cac / cpa == pytest.approx(orders / customers)
+
+
+def test_campaign_roas_leaves_direct_revenue_out_and_blended_roas_does_not(
+    layer: SemanticLayer, con: duckdb.DuckDBPyConnection
+) -> None:
+    """docs/AUDIT.md, R11-3. Two names, two descriptions, one formula, one number."""
+    roas, blended = con.execute(layer.build_query(["roas", "blended_roas"])).fetchone() or (
+        0,
+        0,
+    )
+    direct, spend = con.execute(
+        "select sum(revenue_usd) filter (where campaign_name = '(direct)'), sum(spend_usd) "
+        f"from {TABLE}"
+    ).fetchone() or (0, 0)
+    assert blended - roas == pytest.approx(float(direct) / float(spend))
+    assert blended - roas > 0.05
