@@ -37,8 +37,9 @@ def gemini_capture() -> Iterator[dict[str, Any]]:
             captured["generate"] = kwargs
             return types.SimpleNamespace(
                 text='{"action": "answer"}',
-                usage_metadata=types.SimpleNamespace(
-                    prompt_token_count=13, candidates_token_count=5
+                usage_metadata=captured.get(
+                    "usage",
+                    types.SimpleNamespace(prompt_token_count=13, candidates_token_count=5),
                 ),
                 candidates=[types.SimpleNamespace(finish_reason="STOP")],
             )
@@ -95,6 +96,17 @@ def test_gemini_adapter_uses_workload_identity_and_preserves_roles(
     assert response.usage.input_tokens == 13
     assert response.usage.output_tokens == 5
     assert client.count_tokens("hello") == 17
+
+
+def test_gemini_thinking_is_counted_as_output(gemini_capture: dict[str, Any]) -> None:
+    """It is billed as output and reported in its own field, which the adapter ignored."""
+    from campaign_copilot.llm.client import GeminiClient
+
+    gemini_capture["usage"] = types.SimpleNamespace(
+        prompt_token_count=13, candidates_token_count=5, thoughts_token_count=200
+    )
+    client = GeminiClient(model="gemini-x", project="project-x", location="global")
+    assert client.complete([Message(role="user", content="hi")]).usage.output_tokens == 205
 
 
 # ------------------------------------------------------------------ anthropic

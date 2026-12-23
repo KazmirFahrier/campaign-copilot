@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from campaign_copilot.memory import ConversationMemory
 from campaign_copilot.service.app import Settings, build_tools, create_app
 from campaign_copilot.service.executor import (
     SecretsVisibleError,
+    UnsignedRequestsError,
     assert_no_secrets,
 )
 from campaign_copilot.service.executor import (
@@ -102,6 +104,9 @@ def test_readiness_fails_when_the_warehouse_is_missing() -> None:
     response = TestClient(app).get("/ready")
     assert response.status_code == 503
     assert not response.json()["ready"]
+    # The route is public. It names the dependency and keeps the path out of the response.
+    assert response.json()["checks"]["warehouse"] == "error"
+    assert "nonexistent" not in response.text
 
 
 # ---------------------------------------------------------------- request ids
@@ -212,6 +217,46 @@ def test_configured_bearer_auth_fails_closed() -> None:
         headers={"Authorization": "Bearer secret-token"},
     )
     assert response.status_code == 200
+    # Usage counters are private too. Health and readiness are not: a load balancer reads them.
+    assert client.get("/metrics").status_code == 401
+    bearer = {"Authorization": "Bearer secret-token"}
+    assert client.get("/metrics", headers=bearer).json()["answers"] == 1
+    assert client.get("/health").status_code == 200
+
+
+def test_the_model_is_given_the_output_budget_the_prompt_was_fitted_to() -> None:
+    """The service reserved 2,048 tokens for the answer and let the model write 1,024."""
+    seen: list[int] = []
+
+    class Recording(ScriptedClient):
+        def complete(self, *args: Any, **kwargs: Any) -> Any:
+            seen.append(kwargs["max_tokens"])
+            return super().complete(*args, **kwargs)
+
+    app = create_app(
+        settings=Settings(warehouse_path=DB, max_output_tokens=777),
+        client_factory=lambda: Recording([plan("answer", answer="Done.")]),
+        tools={},
+    )
+    TestClient(app).post("/v1/chat", json={"question": "x"})
+    assert seen == [777]
+
+
+def test_every_event_the_service_sends_is_one_the_web_client_knows() -> None:
+    """The client drops unknown events, and `cancelled` was unknown to it (R11-10).
+
+    The compiler checks that the client handles every event it declares. Nothing checked that it
+    declares every event the server sends, because the two are written in different languages.
+    """
+    root = Path(__file__).resolve().parents[1]
+    sent: set[str] = set()
+    for source in ("agent/loop.py", "service/app.py"):
+        text = (root / "src/campaign_copilot" / source).read_text(encoding="utf-8")
+        sent |= set(re.findall(r'emit\(\s*\{\s*"type": "(\w+)"', text))
+    typescript = (root / "web/src/events.ts").read_text(encoding="utf-8")
+    declared = set(re.findall(r'^  \| \{ type: "(\w+)"', typescript, flags=re.MULTILINE))
+    assert "cancelled" in sent and len(sent) >= 10
+    assert sent == declared
 
 
 def test_production_configuration_fails_closed_without_required_controls() -> None:
@@ -382,6 +427,31 @@ def test_the_executor_runs_code_and_persists_session_state() -> None:
     assert first.json()["ok"]
     second = client.post("/exec", json={"code": "print(sum(rows))", "session_id": "s"})
     assert second.json()["data"]["stdout"].strip() == "6"
+
+
+def test_executor_sessions_do_not_share_variables() -> None:
+    """docs/AUDIT.md, R11-5. The test above passes with every session in one namespace.
+
+    The executor received the session id and dropped it, so two people's conversations read and
+    overwrote the same Python variables, and `/reset` cleared a namespace nobody was using.
+    """
+    executor = create_executor(
+        PythonSandbox(config=SandboxConfig(timeout_seconds=5, cpu_seconds=5)),
+        environ={"PATH": "/usr/bin"},
+    )
+    client = TestClient(executor)
+
+    def run(code: str, session: str) -> dict[str, Any]:
+        response = client.post("/exec", json={"code": code, "session_id": session})
+        return dict(response.json())
+
+    assert run("secret = 'from a'", "a")["ok"]
+    leaked = run("print(secret)", "b")
+    assert not leaked["ok"] and "NameError" in leaked["content"]
+    assert run("print(secret)", "a")["data"]["stdout"].strip() == "from a"
+
+    assert client.post("/reset", json={"code": "", "session_id": "a"}).status_code == 200
+    assert not run("print(secret)", "a")["ok"]
 
 
 def test_the_remote_sandbox_is_indistinguishable_from_the_local_one() -> None:
@@ -597,9 +667,21 @@ def test_an_unauthenticated_executor_gets_no_header() -> None:
 
 def test_the_secrets_assertion_is_injectable_so_the_suite_can_run_anywhere() -> None:
     """docs/AUDIT.md, R2-5. A safety check that fails the tests is a check somebody weakens."""
-    create_executor(environ={"PATH": "/usr/bin", "K_SERVICE": "executor"})
+    create_executor(environ={"PATH": "/usr/bin"})
     with pytest.raises(SecretsVisibleError):
         create_executor(environ={"ANTHROPIC_API_KEY": "sk-real"})
+
+
+@pytest.mark.parametrize("where", [{"K_SERVICE": "executor"}, {"CC_ENVIRONMENT": "production"}])
+def test_a_deployed_executor_will_not_start_without_the_key_that_verifies_callers(
+    where: dict[str, str],
+) -> None:
+    """It used to start, and run code for anyone who could reach it (R11-5)."""
+    with pytest.raises(UnsignedRequestsError, match="CC_EXECUTOR_SIGNING_PUBLIC_KEY"):
+        create_executor(environ={"PATH": "/usr/bin", **where})
+    public_key = Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+    encoded = base64.b64encode(public_key).decode()
+    create_executor(environ={**where, "CC_EXECUTOR_SIGNING_PUBLIC_KEY": encoded})
 
 
 class _ConcurrencyProbe:

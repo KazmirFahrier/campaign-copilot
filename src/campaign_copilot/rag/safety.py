@@ -110,9 +110,12 @@ def wrap_untrusted(chunk: Chunk, scan: InjectionScan | None = None) -> str:
         if scan.suspicious
         else ""
     )
-    # The delimiter carries the id so a model that echoes it cannot forge a new block.
+    # The delimiter carries the id so a model that echoes it cannot forge a new block. But an id
+    # is a file name and an offset, which an author can guess, so the text may not contain a tag
+    # at all. Warehouse strings get the same treatment in tools/sql.py.
+    text = chunk.text.replace("<", "\\u003c").replace(">", "\\u003e")
     return (
         f'<untrusted_document id="{chunk.citation()}">{warning}\n'
-        f"{chunk.text}\n"
+        f"{text}\n"
         f'</untrusted_document id="{chunk.citation()}">'
     )

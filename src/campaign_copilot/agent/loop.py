@@ -296,7 +296,10 @@ class Agent:
             system, fit = self.memory.render(self._system())
             try:
                 step, stats = self._generator.generate(
-                    Step, [*fit.kept, *scratch], system=system
+                    Step,
+                    [*fit.kept, *scratch],
+                    system=system,
+                    max_tokens=self.memory.budget.max_output_tokens,
                 )
             except StructuredOutputError as err:
                 trace.steps.append(
