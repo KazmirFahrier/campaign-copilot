@@ -20,10 +20,18 @@ Rules, in order:
    ``sum(revenue_usd)`` is allowed. This is what stops the agent inventing arithmetic.
 7. A query must read an allowlisted table, and a projected numeric literal is rejected.
    Otherwise the model can turn its own guess into a "tool fact" with
-   ``SELECT 412000 AS spend`` and defeat the grounding gate.
-8. A ``LIMIT`` is injected if absent and clamped if excessive.
+   ``SELECT 412000 AS spend`` and defeat the grounding gate. For the same reason, rows
+   written into the query itself (``VALUES``, ``UNNEST``) are not a source.
+8. Registered aggregates may be combined only as a registered metric, or with themselves.
+   ``sum(revenue_usd) / sum(impressions)`` uses two allowed atoms to invent a third metric.
+9. A ``LIMIT`` is injected if absent and clamped if excessive.
 
-The guard returns rewritten SQL. Callers execute *that*, never the original string.
+Passing the rules makes a query safe to run. It does not make every number in the result a
+warehouse number: ``length('...')`` is legal SQL. :attr:`GuardResult.unlicensed` lists the
+output columns that were not built from warehouse columns, so that the caller can show them
+without letting them support a claim. See :mod:`campaign_copilot.guardrails.lineage`.
+
+The guard returns rewritten SQL. ``run_sql`` executes *that*, never the original string.
 """
 
 from __future__ import annotations
@@ -33,7 +41,9 @@ from typing import TYPE_CHECKING, Final, cast
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, SqlglotError
+
+from campaign_copilot.guardrails.lineage import Lineage, UnregisteredCombinationError
 
 if TYPE_CHECKING:
     from campaign_copilot.semantic.layer import SemanticLayer
@@ -86,6 +96,7 @@ class ViolationCode(str):
     UNREGISTERED_AGGREGATE = "UNREGISTERED_AGGREGATE"
     TABLE_REQUIRED = "TABLE_REQUIRED"
     LITERAL_PROJECTION = "LITERAL_PROJECTION"
+    UNREGISTERED_COMBINATION = "UNREGISTERED_COMBINATION"
 
 
 class GuardrailViolation(Exception):  # noqa: N818
@@ -107,9 +118,14 @@ class SqlGuardConfig:
             "main_marts.campaign_performance_daily",
             "main_marts.channel_attribution",
             "main_marts.customer_ltv",
+            "main_marts.spend_and_orders",
         }
     )
     allowed_aggregates: frozenset[str] = frozenset()
+    #: ``(numerator, denominator)`` pairs that some registered metric divides. Empty means no
+    #: ratio of two different measures is allowed, so forgetting to pass it fails closed.
+    #: Use :func:`guard_from_semantic_layer`, which reads both sets from the registry.
+    registered_ratios: frozenset[tuple[str, str]] = frozenset()
     default_limit: int = 100
     max_limit: int = 10_000
     allow_star: bool = False
@@ -127,6 +143,10 @@ class GuardResult:
 
     sql: str
     warnings: list[str] = field(default_factory=list)
+    #: Positions of output columns whose numbers did not come from warehouse columns.
+    unlicensed: frozenset[int] = frozenset()
+    #: How many columns the query was written to return, or ``None`` when a star hides it.
+    width: int | None = None
 
 
 class SqlGuard:
@@ -153,6 +173,7 @@ class SqlGuard:
         # FORBIDDEN_FUNCTIONS was never reached. Deleting the entire denylist broke no test
         # (docs/AUDIT.md, R2-7), because the test accepted either violation code.
         self._check_functions(tree)
+        self._check_inline_rows(tree)
         self._check_tables(tree)
         self._check_table_source(tree)
         if not self.config.allow_star:
@@ -161,8 +182,20 @@ class SqlGuard:
         if self.config.require_registered_aggregates and self.config.allowed_aggregates:
             self._check_aggregates(tree)
 
+        lineage = self._trace(tree)
+        if self.config.require_registered_aggregates and self.config.allowed_aggregates:
+            self._check_combinations(lineage)
+        starred = any(not isinstance(s.parent, exp.Func) for s in tree.find_all(exp.Star))
+        unlicensed = frozenset() if starred else lineage.unlicensed_outputs()
+        width = None if starred else lineage.width
+
         tree = self._enforce_limit(tree, warnings)
-        return GuardResult(sql=tree.sql(dialect=DIALECT, pretty=True), warnings=warnings)
+        return GuardResult(
+            sql=tree.sql(dialect=DIALECT, pretty=True),
+            warnings=warnings,
+            unlicensed=unlicensed,
+            width=width,
+        )
 
     # ------------------------------------------------------------------ rules
 
@@ -232,6 +265,22 @@ class SqlGuard:
                     f"Table {qualified!r} is not on the allowlist. Permitted: "
                     f"{sorted(self.config.allowed_tables)}",
                 )
+
+    @staticmethod
+    def _check_inline_rows(tree: exp.Expression) -> None:
+        """Reject rows the query supplies to itself.
+
+        ``FROM (VALUES (412000)) t(spend), some_mart`` names a real table and projects no
+        literal, so both of the rules below pass it, and the model's own number comes back as
+        a row. Even an unused one can multiply every ``sum`` through a cross join.
+        """
+        inline = tree.find(exp.Values, exp.Unnest, exp.Lateral, exp.GenerateSeries)
+        if inline is not None:
+            raise GuardrailViolation(
+                ViolationCode.TABLE_NOT_ALLOWED,
+                f"{type(inline).__name__.upper()} puts rows into the query that the warehouse "
+                "never held. Read from an allowlisted table instead.",
+            )
 
     @staticmethod
     def _check_table_source(tree: exp.Expression) -> None:
@@ -331,6 +380,33 @@ class SqlGuard:
             )
 
     @staticmethod
+    def _trace(tree: exp.Expression) -> Lineage:
+        try:
+            return Lineage(tree)
+        except SqlglotError as err:
+            raise GuardrailViolation(
+                ViolationCode.PARSE_ERROR, f"Could not resolve the names in this query: {err}"
+            ) from err
+
+    def _check_combinations(self, lineage: Lineage) -> None:
+        """Reject metrics assembled from registered parts.
+
+        The atom rule checks the pieces. This checks how they are put together, through
+        subqueries and aliases, because an invented metric is usually one division away.
+        """
+        try:
+            lineage.check_combinations(
+                self.config.allowed_aggregates, self.config.registered_ratios
+            )
+        except UnregisteredCombinationError as err:
+            raise GuardrailViolation(
+                ViolationCode.UNREGISTERED_COMBINATION,
+                f"{err.expression!r} combines measures in a way no registered metric defines. "
+                "Call list_metrics and use a registered metric. If none fits, say that the "
+                "metric is not defined instead of inventing it.",
+            ) from err
+
+    @staticmethod
     def _apply_limit(tree: exp.Expression, n: int) -> exp.Expression:
         """Attach a LIMIT. Set operations must be wrapped in a subquery first."""
         if isinstance(tree, exp.Select):
@@ -357,7 +433,15 @@ class SqlGuard:
 
 
 def guard_from_semantic_layer(layer: SemanticLayer, **overrides: object) -> SqlGuard:
-    """Build a guard whose aggregate allowlist is derived from the semantic layer."""
+    """Build a guard whose allowlists of aggregates and ratios come from the semantic layer.
+
+    Build every production guard this way. A guard given the aggregates and not the ratios
+    refuses each two-measure ratio, ROAS included.
+    """
     return SqlGuard(
-        SqlGuardConfig(allowed_aggregates=layer.aggregate_atoms(), **overrides)  # type: ignore[arg-type]
+        SqlGuardConfig(
+            allowed_aggregates=layer.aggregate_atoms(),
+            registered_ratios=layer.registered_ratios(),
+            **overrides,  # type: ignore[arg-type]
+        )
     )

@@ -3,8 +3,8 @@
 Two tools, deliberately, with a preference order the system prompt enforces:
 
 * :class:`QueryMetricsTool` is the path of least resistance. The agent names metrics and
-  dimensions; the semantic layer compiles the SQL. It cannot produce wrong arithmetic
-  because it never writes arithmetic.
+  dimensions; the semantic layer compiles the SQL, so the agent never writes arithmetic. It
+  does write the filters, as text, so the compiled query passes the same guardrail as below.
 * :class:`RunSqlTool` is the escape hatch for shapes the semantic layer does not express
   (window functions, self-joins, period-over-period). It passes through the guardrail,
   which rejects any aggregate that is not a registered metric atom.
@@ -17,13 +17,18 @@ useless for the questions people actually ask. Both, with a preference, is the a
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
 import duckdb
 
-from campaign_copilot.guardrails.sql_guard import GuardrailViolation, SqlGuard
+from campaign_copilot.guardrails.sql_guard import (
+    GuardrailViolation,
+    GuardResult,
+    SqlGuard,
+    guard_from_semantic_layer,
+)
 from campaign_copilot.semantic.layer import SemanticError, SemanticLayer
 from campaign_copilot.tools.base import ToolResult, ToolSpec
 
@@ -80,19 +85,58 @@ def render_table(columns: list[str], rows: list[tuple[Any, ...]]) -> str:
 
 @dataclass
 class Warehouse:
-    """A read-only DuckDB handle. ``read_only`` is belt to the guardrail's braces."""
+    """A read-only DuckDB handle. The connection settings are belt to the guardrail's braces.
+
+    ``read_only`` means a missed ``DROP`` fails. ``enable_external_access = false`` means a
+    missed ``read_csv`` cannot open a file or a socket. DuckDB insists that every connection to
+    one file in one process uses the same settings, so open them all with :meth:`connect`.
+    """
 
     db_path: Path
 
+    def connect(self) -> duckdb.DuckDBPyConnection:
+        """Open a read-only connection that cannot reach the filesystem or the network."""
+        return duckdb.connect(
+            str(self.db_path), read_only=True, config={"enable_external_access": "false"}
+        )
+
     def execute(self, sql: str) -> tuple[list[str], list[tuple[Any, ...]]]:
         """Run ``sql`` and return column names and rows."""
-        con = duckdb.connect(str(self.db_path), read_only=True)
+        con = self.connect()
         try:
             cursor = con.execute(sql)
             columns = [d[0] for d in cursor.description or []]
             return columns, cursor.fetchall()
         finally:
             con.close()
+
+
+def _unlicensed_columns(checked: GuardResult, columns: list[str]) -> frozenset[int]:
+    """Which result columns may not support a claim.
+
+    If the result has a different shape from the query that was traced, the positions mean
+    nothing, so none of it is evidence.
+    """
+    if checked.width is not None and checked.width != len(columns):
+        return frozenset(range(len(columns)))
+    return checked.unlicensed
+
+
+def _unlicensed_note(
+    unlicensed: frozenset[int], columns: list[str], rows: list[tuple[Any, ...]]
+) -> str:
+    """Tell the model which numbers it can see and may not state."""
+    names = [
+        columns[i]
+        for i in sorted(unlicensed)
+        if any(isinstance(r[i], (int, float)) and not isinstance(r[i], bool) for r in rows)
+    ]
+    if not names:
+        return ""
+    return (
+        f"\n\nNOTE: {', '.join(names)}: these numbers come from a constant, a literal or a row "
+        "position in the query, not from a warehouse column. Do not state them in the answer."
+    )
 
 
 # --------------------------------------------------------------------- metadata
@@ -146,10 +190,17 @@ class ListMetricsTool:
 
 @dataclass
 class QueryMetricsTool:
-    """Compile a metric request through the semantic layer, then execute it."""
+    """Compile a metric request through the semantic layer, check it, then execute it.
+
+    The layer writes the metrics and the model writes the filters, so a compiled query is not
+    trusted text. For ten audit rounds it was treated as one: it went straight to DuckDB, and a
+    filter that closed the parenthesis could add a ``UNION`` and put any number in the result
+    (docs/AUDIT.md, R11-1).
+    """
 
     layer: SemanticLayer
     warehouse: Warehouse
+    guard: SqlGuard = field(init=False, repr=False)
 
     spec: ClassVar[ToolSpec] = ToolSpec(
         name="query_metrics",
@@ -193,8 +244,12 @@ class QueryMetricsTool:
         },
     )
 
+    def __post_init__(self) -> None:
+        """Build the guardrail once. The registry does not change while the tool is alive."""
+        self.guard = guard_from_semantic_layer(self.layer)
+
     def run(self, **kwargs: Any) -> ToolResult:
-        """Compile and execute, returning rows plus the SQL that produced them."""
+        """Compile, check and execute, returning rows plus the SQL that produced them."""
         metrics: list[str] = kwargs.get("metrics", [])
         dimensions: list[str] = kwargs.get("dimensions", []) or []
         filters: list[str] = kwargs.get("filters", []) or []
@@ -206,27 +261,35 @@ class QueryMetricsTool:
                 having=kwargs.get("having", []) or [],
                 order_by=kwargs.get("order_by"),
                 descending=kwargs.get("descending", True),
-                limit=kwargs.get("limit", 100),
+                limit=min(int(kwargs.get("limit") or 100), self.guard.config.max_limit),
             )
         except SemanticError as err:
             return ToolResult.failure("SEMANTIC_ERROR", str(err))
 
         try:
+            checked = self.guard.check(sql)
+        except GuardrailViolation as violation:
+            return ToolResult.failure(violation.code, violation.message)
+
+        try:
+            # The compiled text, not the guard's rewrite: the layer has already applied a limit,
+            # and this is the SQL the user is shown.
             columns, rows = self.warehouse.execute(sql)
-        except duckdb.Error as err:  # pragma: no cover - compiled SQL should always run
+        except duckdb.Error as err:
             return ToolResult.failure("EXECUTION_ERROR", str(err))
 
         notes = self.layer.ambiguity_notes(metrics, filters)
-        content = render_table(columns, rows)
+        unlicensed = _unlicensed_columns(checked, columns)
+        content = render_table(columns, rows) + _unlicensed_note(unlicensed, columns, rows)
         if notes:
             content += "\n\nAMBIGUITY NOTES (you must clarify or state your assumption):\n"
             content += "\n".join(notes)
-        return ToolResult.success(
+        return ToolResult.table(
             content,
             sql=sql,
             columns=columns,
             rows=[list(r) for r in rows],
-            row_count=len(rows),
+            unlicensed=unlicensed,
         )
 
 
@@ -245,7 +308,8 @@ class RunSqlTool:
         description=(
             "Execute a read-only SELECT against the marts. Use only for shapes "
             "query_metrics cannot express. Aggregates must be metric definitions from "
-            "list_metrics; inventing your own arithmetic over fact columns is rejected."
+            "list_metrics; inventing your own arithmetic over fact columns is rejected, and "
+            "so is dividing two registered aggregates that no registered metric divides."
         ),
         input_schema={
             "type": "object",
@@ -267,14 +331,15 @@ class RunSqlTool:
         except duckdb.Error as err:
             return ToolResult.failure("EXECUTION_ERROR", str(err))
 
-        content = render_table(columns, rows)
+        unlicensed = _unlicensed_columns(checked, columns)
+        content = render_table(columns, rows) + _unlicensed_note(unlicensed, columns, rows)
         if checked.warnings:
             content += "\n\nWARNINGS: " + "; ".join(checked.warnings)
-        return ToolResult.success(
+        return ToolResult.table(
             content,
             sql=checked.sql,
             columns=columns,
             rows=[list(r) for r in rows],
-            row_count=len(rows),
+            unlicensed=unlicensed,
             warnings=checked.warnings,
         )

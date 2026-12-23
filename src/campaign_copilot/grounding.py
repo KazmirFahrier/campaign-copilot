@@ -10,13 +10,17 @@ observed.
 
 The hard part is not finding numbers in text; it is deciding what counts as a match.
 An agent that queries `9.7013...` and writes "9.70" has not hallucinated, and a checker
-that says otherwise will be switched off within a day. So two relaxations, each of
+that says otherwise will be switched off within a day. So three relaxations, each of
 which is a rule rather than a fudge factor:
 
 1. **Rounding.** A claim is grounded if some fact rounds to it at the claim's own
    precision. "9.70" is grounded by 9.7013 because ``round(9.7013, 2) == 9.70``.
 2. **Scale.** "12.3%" is grounded by either 12.3 or 0.123. Ratios live in the warehouse
    as fractions and in prose as percentages, and the agent must be allowed to convert.
+3. **Round thousands.** A claim about a fact of 1,000 or more may be off by 0.05%, so
+   "$412,300" is grounded by 412,345.23. Below 1,000 the claim's own decimals decide. The
+   allowance used to apply at every size, so a ROAS of 9.7457 also grounded "9.7500".
+
 Everything else is ungrounded and the answer does not ship.
 
 Question numbers are never evidence. The answer may say "the requested threshold" without
@@ -146,6 +150,8 @@ class GroundingChecker:
     """Verifies that an answer states only numbers some tool produced."""
 
     relative_tolerance: Decimal = Decimal("0.0005")
+    #: Facts smaller than this get no relative tolerance, only rounding.
+    relative_floor: Decimal = Decimal(1000)
     ignored_integers: frozenset[int] = field(default_factory=lambda: _IGNORED_INTEGERS)
 
     def check(
@@ -189,6 +195,12 @@ class GroundingChecker:
             context_only=(),
         )
 
+    def supports(self, number: str, facts: list[float]) -> bool:
+        """True when some fact grounds ``number``, with nothing waved through as prose."""
+        value = Decimal(number)
+        licensed = [Decimal(str(f)) for f in facts if math.isfinite(f)]
+        return self._is_grounded(Claim(number, value, is_percent=False), licensed)
+
     # ------------------------------------------------------------------ internals
 
     def _is_ignorable(self, claim: Claim) -> bool:
@@ -225,6 +237,7 @@ class GroundingChecker:
         quantum = Decimal(1).scaleb(-decimals)
         if abs(fact - claim) <= quantum / 2:
             return True
-        # Relative tolerance, for values large enough that absolute rounding is silly.
-        scale = abs(fact) if fact else Decimal(1)
-        return abs(fact - claim) <= self.relative_tolerance * scale
+        # Relative tolerance, only for values large enough that absolute rounding is silly.
+        if abs(fact) < self.relative_floor:
+            return False
+        return abs(fact - claim) <= self.relative_tolerance * abs(fact)
