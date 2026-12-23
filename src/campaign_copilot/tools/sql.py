@@ -17,6 +17,9 @@ useless for the questions people actually ask. Both, with a preference, is the a
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
@@ -32,7 +35,14 @@ from campaign_copilot.guardrails.sql_guard import (
 from campaign_copilot.semantic.layer import SemanticError, SemanticLayer
 from campaign_copilot.tools.base import ToolResult, ToolSpec
 
-__all__ = ["ListMetricsTool", "QueryMetricsTool", "RunSqlTool", "Warehouse", "render_table"]
+__all__ = [
+    "ListMetricsTool",
+    "QueryMetricsTool",
+    "QueryTimeoutError",
+    "RunSqlTool",
+    "Warehouse",
+    "render_table",
+]
 
 MAX_RENDERED_ROWS = 50
 WAREHOUSE_DATA_NOTICE = (
@@ -83,6 +93,43 @@ def render_table(columns: list[str], rows: list[tuple[Any, ...]]) -> str:
     return f"{notice}{header}\n{divider}\n{body}{note}"
 
 
+class QueryTimeoutError(Exception):
+    """A query was still running when its time was up."""
+
+
+@contextmanager
+def _deadline(con: duckdb.DuckDBPyConnection, seconds: float) -> Iterator[None]:
+    """Interrupt whatever ``con`` is running after ``seconds``.
+
+    DuckDB has no statement timeout. ``interrupt`` is its one method that another thread may
+    call, and it is lost if it lands between two calls, so the watcher repeats it.
+    """
+    finished, expired = threading.Event(), threading.Event()
+
+    def watch() -> None:
+        if finished.wait(seconds):
+            return
+        expired.set()
+        while not finished.is_set():
+            con.interrupt()
+            finished.wait(0.05)
+
+    watcher = threading.Thread(target=watch, name="sql-deadline", daemon=True)
+    watcher.start()
+    try:
+        yield
+    except duckdb.Error as err:
+        if expired.is_set():
+            raise QueryTimeoutError(
+                f"The query was stopped after {seconds:g} s. Filter the dates, aggregate each "
+                "table before joining it, or ask for fewer rows."
+            ) from err
+        raise
+    finally:
+        finished.set()
+        watcher.join()
+
+
 @dataclass
 class Warehouse:
     """A read-only DuckDB handle. The connection settings are belt to the guardrail's braces.
@@ -90,9 +137,14 @@ class Warehouse:
     ``read_only`` means a missed ``DROP`` fails. ``enable_external_access = false`` means a
     missed ``read_csv`` cannot open a file or a socket. DuckDB insists that every connection to
     one file in one process uses the same settings, so open them all with :meth:`connect`.
+
+    The guard decides what a query may read, not how long it takes. A legal self-join can run
+    for hours, so :meth:`execute` stops every query after ``timeout_seconds``, the limit a
+    Python cell has too.
     """
 
     db_path: Path
+    timeout_seconds: float = 10.0
 
     def connect(self) -> duckdb.DuckDBPyConnection:
         """Open a read-only connection that cannot reach the filesystem or the network."""
@@ -101,12 +153,17 @@ class Warehouse:
         )
 
     def execute(self, sql: str) -> tuple[list[str], list[tuple[Any, ...]]]:
-        """Run ``sql`` and return column names and rows."""
+        """Run ``sql`` and return column names and rows.
+
+        Raises:
+            QueryTimeoutError: if it takes longer than ``timeout_seconds``.
+        """
         con = self.connect()
         try:
-            cursor = con.execute(sql)
-            columns = [d[0] for d in cursor.description or []]
-            return columns, cursor.fetchall()
+            with _deadline(con, self.timeout_seconds):
+                cursor = con.execute(sql)
+                columns = [d[0] for d in cursor.description or []]
+                return columns, cursor.fetchall()
         finally:
             con.close()
 
@@ -125,7 +182,7 @@ def _unlicensed_columns(checked: GuardResult, columns: list[str]) -> frozenset[i
 def _unlicensed_note(
     unlicensed: frozenset[int], columns: list[str], rows: list[tuple[Any, ...]]
 ) -> str:
-    """Tell the model which numbers it can see and may not state."""
+    """Tell the model which numbers it can see and may not state, and how to get one it can."""
     names = [
         columns[i]
         for i in sorted(unlicensed)
@@ -134,8 +191,10 @@ def _unlicensed_note(
     if not names:
         return ""
     return (
-        f"\n\nNOTE: {', '.join(names)}: these numbers come from a constant, a literal or a row "
-        "position in the query, not from a warehouse column. Do not state them in the answer."
+        f"\n\nNOTE: {', '.join(names)}: shown, but not evidence. Do not state these numbers in "
+        "the answer. A number counts if it is a stored value, a registered aggregate over all "
+        "matching rows of one mart, or a ratio or difference of those. Aggregate each mart "
+        "first and join afterwards, with no LIMIT or UNION under the aggregate."
     )
 
 
@@ -275,6 +334,8 @@ class QueryMetricsTool:
             # The compiled text, not the guard's rewrite: the layer has already applied a limit,
             # and this is the SQL the user is shown.
             columns, rows = self.warehouse.execute(sql)
+        except QueryTimeoutError as err:
+            return ToolResult.failure("QUERY_TIMEOUT", str(err))
         except duckdb.Error as err:
             return ToolResult.failure("EXECUTION_ERROR", str(err))
 
@@ -328,6 +389,8 @@ class RunSqlTool:
 
         try:
             columns, rows = self.warehouse.execute(checked.sql)
+        except QueryTimeoutError as err:
+            return ToolResult.failure("QUERY_TIMEOUT", str(err))
         except duckdb.Error as err:
             return ToolResult.failure("EXECUTION_ERROR", str(err))
 

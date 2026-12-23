@@ -16,6 +16,7 @@ import pytest
 
 from campaign_copilot.agent import Agent
 from campaign_copilot.agent.loop import AgentResult
+from campaign_copilot.grounding import GroundingChecker
 from campaign_copilot.guardrails.python_inputs import PythonLedger
 from campaign_copilot.guardrails.sql_guard import (
     GuardrailViolation,
@@ -36,6 +37,7 @@ from campaign_copilot.tools import (
 
 DB = Path(__file__).resolve().parents[1] / "warehouse" / "campaign_copilot.duckdb"
 T = "main_marts.campaign_performance_daily"
+BY_CHANNEL = f"select channel, sum(spend_usd) as spend_usd from {T}"
 LTV = "main_marts.customer_ltv"
 
 
@@ -201,13 +203,26 @@ def test_registered_ratios_gaps_and_shares_still_pass(guard: SqlGuard, sql: str)
         "row_number() over (order by event_date)",
         "epoch(now())",
         "true::int + true::int",
+        "rowid",
+        "length(channel)",
+        "sessions + sessions",
+        "sessions - ((sessions - sessions) - sessions)",
+        "-sessions",
+        "sessions % sessions",
+        "(sessions >= sessions)::int",
+        "epoch(event_date)",
+        "list_sum([sessions, sessions])",
+        "favg(revenue_usd / spend_usd)",
     ],
 )
 def test_a_column_the_model_authored_licenses_nothing(guard: SqlGuard, expression: str) -> None:
-    """It may be shown. It may not support a claim."""
+    """It may be shown. It may not support a claim.
+
+    The second half of the list reads real columns. Origin alone let those through, and with
+    addition any number can be built from a column divided by itself (R12-1).
+    """
     result = guard.check(
-        f"select sum(spend_usd) as spend, x from (select spend_usd, "
-        f"{expression} as x from {T}) q group by 2"
+        f"select spend_usd, x from (select spend_usd, {expression} as x from {T}) q"
     )
     assert set(result.unlicensed) == {1}
 
@@ -227,6 +242,131 @@ def test_a_column_the_model_authored_licenses_nothing(guard: SqlGuard, expressio
 )
 def test_the_origin_is_followed_through_subqueries(guard: SqlGuard, sql: str) -> None:
     assert set(guard.check(sql).unlicensed) == {0}
+
+
+ONES = f"select sessions / sessions as sessions, channel from {T} where sessions > 0"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"select sum(sessions) as n from ({ONES} limit 2060) q",
+        f"select s + s as n from (select sum(spend_usd) as s from {T}) q",
+        f"select s - ((s - s) - s) as n from (select sum(spend_usd) as s from {T}) q",
+        f"with a as (select sum(spend_usd) as s from {T}), "
+        "b as (select (s - s) / s as z, s / s as o from a) select o - (z - o) as n from b",
+        f"select sum(spend_usd) as n from (select spend_usd from {T} union all "
+        f"select spend_usd from {T}) q",
+        f"select sum(spend_usd) as n from {T} a join {LTV} b "
+        "on a.channel = b.acquisition_channel",
+        f"select count(*) as n from {T}, {LTV}",
+        f"select count(*) as n from {T} where rowid < 412",
+        f"select count(*) as n from (select channel, row_number() over () as rn from {T}) q "
+        "where rn <= 412",
+        f"select count(*) filter (where rn <= '412') as n from (select row_number() over () "
+        f"as rn from {T}) q",
+        f"select count(*) as n from (select r as k from (select rowid as r from {T}) a) b "
+        "where k < 412",
+        f"select count(*) as n from (select channel from {T} "
+        "qualify row_number() over () <= 412) q",
+        f"select count(customer_id) as n from {LTV} "
+        f"where customer_id in (select customer_id from {LTV} limit 412)",
+        f"select count(*) over (order by customer_id) as n from {LTV}",
+        f"select sum(spend_usd) as n from (select spend_usd, unnest(['a', 'b']) as x "
+        f"from {T}) q",
+        f"select sum(spend_usd) as n from ({BY_CHANNEL} group by 1, unnest(['a', 'b'])) q",
+        "select sum(spend_usd) as n from (select spend_usd, "
+        f"regexp_split_to_table('a,b', ',') as x from {T}) q",
+        f"select sum(spend_usd) as n from ({BY_CHANNEL} group by rollup (channel)) q",
+        f"select sum(spend_usd) as n from ({BY_CHANNEL} group by cube (channel)) q",
+        f"select sum(spend_usd) as n from ({BY_CHANNEL} "
+        "group by grouping sets ((channel), ())) q",
+        "select sum(sessions) as n from (select event_date, count(distinct customer_id) "
+        "as sessions from main_marts.spend_and_orders group by 1) q",
+        f"select n from {T} unpivot (n for m in (clicks, sessions)) q",
+    ],
+)
+def test_a_total_reads_every_matching_row_once(guard: SqlGuard, sql: str) -> None:
+    """A LIMIT, a join, a UNION or a row position lets the query pick the total (R12-1)."""
+    assert set(guard.check(sql).unlicensed) == {0}
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        f"select event_date, spend_usd, clicks from {T} order by spend_usd desc limit 5",
+        f"select month(event_date) as m, extract(year from event_date) as y, "
+        f"date_part('quarter', event_date) as q, sum(spend_usd) as s from {T} group by 1, 2, 3",
+        f"select round(sum(spend_usd)) as r, sum(spend_usd)::bigint as i from {T}",
+        f"select sum(spend_usd) as s from ({BY_CHANNEL} group by 1) q",
+        "select sum(spend_usd) as s from (select case when channel = 'video' then spend_usd "
+        f"end as spend_usd from {T}) q",
+        f"select coalesce(sum(spend_usd), null) as s from {T}",
+        "select sum(spend_usd) as s from (select strftime(event_date, '%Y-%m') as m, "
+        f"lower(channel) as c, spend_usd from {T}) q group by m",
+        f"select channel, spend from (select channel, sum(spend_usd) as spend, row_number() "
+        f"over (order by sum(spend_usd) desc) as rn from {T} group by 1) q where rn = 1",
+        "with m as (select month(event_date) as m, sum(revenue_usd) "
+        f"/ nullif(sum(spend_usd), 0) as roas from {T} group by 1) "
+        "select a.roas, b.roas, a.roas - b.roas as change, "
+        "(a.roas - b.roas) / nullif(b.roas, 0) as pct from m a join m b on a.m > b.m",
+        f"with c as (select channel, sum(spend_usd) as s from {T} group by 1), "
+        f"t as (select sum(spend_usd) as s from {T}) select c.channel, c.s / t.s from c, t",
+        f"select sum(spend_usd) as s from {T} where channel in "
+        f"(select acquisition_channel from {LTV})",
+        f"with few as (select channel from {T} limit 50) select sum(spend_usd) as s from {T}",
+        f"select sum(spend_usd) as s from {T} where channel in "
+        f"(select channel from ({BY_CHANNEL} group by 1) q order by spend_usd desc limit 1)",
+        f"select sum(spend_usd) as s from ({BY_CHANNEL} group by 1 order by 2 desc limit 3) q",
+    ],
+)
+def test_what_analysts_ask_for_is_still_evidence(guard: SqlGuard, sql: str) -> None:
+    """Stored values, totals, top-of-group, shares, and change between two periods."""
+    assert not guard.check(sql).unlicensed
+
+
+@pytest.mark.parametrize(
+    ("limit", "is_evidence"),
+    [("12", True), ("13", False), ("12 offset 3", True), ("10 percent", False)],
+)
+def test_the_top_few_are_evidence_and_a_chosen_count_is_not(
+    guard: SqlGuard, limit: str, is_evidence: bool
+) -> None:
+    """The line is where the grounding gate stops ignoring whole numbers, so nothing leaks."""
+    ignored = GroundingChecker().ignored_integers
+    assert 12 in ignored and 13 not in ignored
+    checked = guard.check(
+        f"select count(*) as n from (select channel from {T} limit {limit}) q"
+    )
+    assert bool(checked.unlicensed) is not is_evidence
+
+
+def test_a_cte_that_is_not_read_lends_no_names(guard: SqlGuard) -> None:
+    """`impressions` below is the mart's column, whatever the unused CTE calls revenue."""
+    with pytest.raises(GuardrailViolation) as err:
+        guard.check(
+            f"with t as (select revenue_usd as impressions from {T}) "
+            f"select sum(revenue_usd) / sum(impressions) as x from {T}"
+        )
+    assert err.value.code is ViolationCode.UNREGISTERED_COMBINATION
+
+
+def test_a_recursive_query_is_refused(guard: SqlGuard) -> None:
+    with pytest.raises(GuardrailViolation) as err:
+        guard.check(
+            f"with recursive r(n, one) as (select sessions / sessions, sessions / sessions "
+            f"from {T} union all select n + one, one from r where n < 412000) select n from r"
+        )
+    assert err.value.code is ViolationCode.RECURSION_NOT_ALLOWED
+
+
+def test_deep_nesting_is_traced_once(guard: SqlGuard) -> None:
+    """Sixty levels of `s / s` name 2**60 leaves."""
+    steps = "".join(
+        f", a{i} as (select a{i - 1}.s / a{i - 1}.s as s from a{i - 1})" for i in range(1, 60)
+    )
+    sql = f"with a0 as (select sum(spend_usd) as s from {T}){steps} select s from a59"
+    assert not guard.check(sql).unlicensed
 
 
 @pytest.mark.parametrize(
@@ -276,6 +416,22 @@ ROUTES: list[tuple[str, list[tuple[str, dict[str, Any]]]]] = [
             ("python_exec", {"code": "print(x)"}),
         ],
     ),
+    (
+        "a doubled ladder",
+        [
+            (
+                "run_sql",
+                {
+                    "sql": f"with a0 as (select sum(sessions) as s from ({ONES} limit 103) q)"
+                    + "".join(
+                        f", a{i} as (select {' + '.join(['s'] * n)} as s from a{i - 1})"
+                        for i, n in enumerate((2, 2, 2, 2, 2, 5, 5, 5), start=1)
+                    )
+                    + " select s as spend from a8"
+                },
+            )
+        ],
+    ),
 ]
 
 
@@ -290,8 +446,12 @@ def test_an_invented_number_never_ships(
 
 
 def test_the_row_count_is_not_a_fact(tools: dict[str, Any]) -> None:
-    """The model picks the LIMIT, so it picks the row count: `limit 412` made 412 citable."""
-    sql = f"select spend_usd from {T} limit 412"
+    """The model picks the LIMIT, so it picks the row count: `limit 412` made 412 citable.
+
+    The column holds no numbers. This test once read `spend_usd`, in no particular order, and
+    failed whenever a spend of $411.54 was among the first 412 rows (R12-2).
+    """
+    sql = f"select campaign_name from {T} limit 412"
     result = tools["run_sql"].run(sql=sql)
     assert result.data["row_count"] == 412
     assert 412.0 not in result.numeric_facts()

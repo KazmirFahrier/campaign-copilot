@@ -8,7 +8,7 @@ layer, executing it in a sandbox, and refusing to state a number it cannot trace
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-> **Status: deployed and operational on Google Cloud.** More than 370 Python tests plus 12
+> **Status: deployed and operational on Google Cloud.** More than 430 Python tests plus 12
 > TypeScript tests,
 > `mypy --strict`, `tsc --strict`, `terraform validate`. The evaluation regression gate,
 > the report provenance check, the Terraform validation and the TypeScript typecheck all run
@@ -24,8 +24,9 @@ layer, executing it in a sandbox, and refusing to state a number it cannot trace
 > it existed to protect, an integrity check weak enough to hide a bug in the shipped report, and
 > an installed package that could not find its own configuration, and a query that could turn a
 > model supplied literal into fake grounding evidence. The eleventh round found that the preferred
-> query tool skipped the SQL guard and that CAC was wrong. The findings are fixed in this
-> repository; the live release predates that round. The audit process
+> query tool skipped the SQL guard and that CAC was wrong. The twelfth found that its own repair
+> still let a query add its way to any number. The findings are fixed in this
+> repository; the live release predates both rounds. The audit process
 > itself introduced three defects, which is written up
 > rather than hidden. Each round used a method the previous four could not: source-reading,
 > adversarial inputs, auditing the audit, a fresh install, and real sockets.
@@ -164,9 +165,11 @@ and until the eleventh audit they reached DuckDB unchecked: `1=0) union all sele
 checked like any other. Behind both, the connection is read only and has external access switched
 off.
 
-The guard also reports which output columns the *model* authored. `cast('412000' as integer)`, a
-date difference between two typed dates, or a count over a `LIMIT` is a legal query and not
-evidence. Such a column is shown to the model, with a note, and cannot support a claim.
+The guard also decides which output columns are evidence. The list is short: a value stored in a
+mart, a registered total over every matching row of one mart, and a ratio, difference or percentage
+change of those. Everything else, such as `cast('412000' as integer)`, `spend + spend`, or a sum
+over a join or a `LIMIT 412`, is a legal query and not evidence. It is shown to the model, with a
+note, and cannot support a claim. A query that runs for more than ten seconds is stopped.
 
 ## The LLM core
 

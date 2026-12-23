@@ -25,10 +25,12 @@ regenerated with digits.
 
 A tool can also be made to *return* an invented number, so what counts as evidence is decided
 column by column. `SqlGuard` requires a real allowlisted table, rejects projected numeric
-literals and inline rows, and traces every output column to its origin. A column built from
-anything but warehouse columns (`cast('412000' as integer)`, a difference of typed dates, a count
-over a `LIMIT`) is shown to the model and licenses nothing. Row counts are not evidence. Python
-output is evidence only when every number in the code came from a query this turn.
+literals, inline rows and recursion, and traces every output column to its origin. A stored value
+is evidence, and so is a registered total over all matching rows of one mart, and a ratio,
+difference or percentage change of those. Anything else (`cast('412000' as integer)`,
+`spend + spend`, a count over a `LIMIT`, a sum over a join) is shown to the model and licenses
+nothing. Row counts are not evidence. Python output is evidence only when every number in the code
+came from a query this turn.
 
 **Enforced in** `grounding.py`, `guardrails/lineage.py` and `guardrails/python_inputs.py`, called
 from `agent/loop.py`; measured by `ungrounded_answers_shipped` (the `no_grounding` ablation ships

@@ -125,9 +125,11 @@ Secret Manager, Vertex AI, and monitoring resources. The final release id and li
 result are updated with each verified release. See [`runbook.md`](runbook.md) for incident
 response and rollback.
 
-Verified release: `f556190`. It predates audit round eleven, so the live service keeps the
-behaviour described there until the next release. After deploying, also check that two sessions do
-not share Python variables and that anonymous `/metrics` returns 401.
+Verified release: `f556190`. It predates audit rounds eleven and twelve, so the live service keeps
+the behaviour described there until the next release. After deploying, also check that two sessions
+do not share Python variables and that anonymous `/metrics` returns 401. For the Python check, ask
+for a calculation on a queried number: one that uses none, such as the `42` below, is no longer
+evidence.
 
 | Check | Result |
 |---|---|

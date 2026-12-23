@@ -2,15 +2,24 @@
 
 The grounding gate asks "did a query return this number?". That is only worth asking if the
 query *read* the number from the warehouse. A model that wants to state 412,000 has many ways
-to make DuckDB hand it back: ``cast('412000' as integer)``, the distance between two date
-literals, ``length('...')``, ``count(*)`` over a ``LIMIT 4120``. Refusing each spelling as it
-is discovered is a denylist, and rounds nine and ten of ``docs/AUDIT.md`` show how that goes.
+to make DuckDB hand it back: ``cast('412000' as integer)``, ``count(*)`` over a
+``LIMIT 412000``, ``s + s``, a recursive CTE that counts. Refusing each spelling as it is
+discovered is a denylist, and ``docs/AUDIT.md`` shows three rounds of how that goes.
 
-So this module traces instead. Two questions are answered on the parsed tree, both resolved
-through subqueries, CTEs and set operations:
+So this module lists what *is* evidence, and everything else is not. Two questions are answered
+on the parsed tree, both resolved through subqueries, CTEs and set operations:
 
-* **Origin.** Is this output column built only from warehouse columns? If a literal, a constant
-  or a row position reaches it, the column may still be shown, but it licenses no number.
+* **Origin.** An output column supports a claim if it is one of these, and nothing else:
+
+  - a value stored in a mart, or the year, month or day of a stored date;
+  - a ``sum`` or ``count`` over every row the query's filters select from one mart;
+  - a quotient of two of those, or the difference or percentage change between two values of the
+    same measure.
+
+  There is no addition, because a query that can add can count to any number. For the same
+  reason a total must read whole rows: a ``LIMIT``, a join, a ``UNION`` or a row position lets
+  the query decide how often a row is counted. "The top three" is the exception: a ``LIMIT`` of
+  twelve or less can only count to numbers the grounding gate ignores anyway.
 * **Measure.** Which registered aggregates does this expression combine? ``sum(revenue_usd)``
   and ``sum(impressions)`` are both registered. Their quotient is not a metric anybody defined.
 
@@ -22,6 +31,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Final
 
 from sqlglot import exp
@@ -31,9 +41,70 @@ __all__ = ["Lineage", "UnregisteredCombinationError", "measure_token"]
 
 DIALECT: Final = "duckdb"
 
-#: ``date_part('month', d)`` names a unit in its first argument. That string is a keyword that
-#: happens to be quoted, not a value.
+#: Calls that return part of a date. The unit is a keyword, even where DuckDB has it quoted.
+_DATE_PARTS: Final = (
+    exp.Year,
+    exp.Quarter,
+    exp.Month,
+    exp.Week,
+    exp.WeekOfYear,
+    exp.Day,
+    exp.DayOfMonth,
+    exp.DayOfWeek,
+    exp.DayOfWeekIso,
+    exp.DayOfYear,
+    exp.DateTrunc,
+    exp.TimestampTrunc,
+    exp.LastDay,
+)
 _UNIT_FUNCTIONS: Final = frozenset({"date_part", "datepart", "date_trunc", "datetrunc"})
+_UNITS: Final = frozenset(
+    {"year", "quarter", "month", "week", "weekofyear", "day", "dayofmonth"}
+    | {"dow", "isodow", "weekday", "dayofweek", "doy", "dayofyear"}
+)
+
+#: Calls that return their first argument, give or take its precision or its sign.
+_SAME_VALUE: Final = (
+    exp.Alias,
+    exp.Paren,
+    exp.Nullif,
+    exp.Round,
+    exp.Trunc,
+    exp.Ceil,
+    exp.Floor,
+    exp.Abs,
+    exp.Filter,
+)
+#: Functions a subquery may project or group by and still return one row per row. ``unnest``
+#: repeats rows, and so do DuckDB macros over it, so an unknown function counts as repeating.
+_ONE_ROW_EACH: Final = (
+    exp.AggFunc,
+    exp.Case,
+    exp.Cast,
+    exp.Coalesce,
+    exp.Concat,
+    exp.Connector,
+    exp.Date,
+    exp.Dayname,
+    exp.Extract,
+    exp.If,
+    exp.Lower,
+    exp.Monthname,
+    exp.RowNumber,
+    exp.Substring,
+    exp.TimeToStr,
+    exp.Trim,
+    exp.Upper,
+    *_DATE_PARTS,
+    *_SAME_VALUE,
+)
+_SUBTOTALS: Final = (exp.Rollup, exp.Cube, exp.GroupingSets)
+#: The largest whole number that is not a claim (``GroundingChecker.ignored_integers``).
+_SMALL_LIMIT: Final = 12
+#: ``true::int`` is 1, and sums of 1 are counts. So a cast must keep the value a value.
+_VALUE_TYPES: Final = (
+    exp.DataType.NUMERIC_TYPES | exp.DataType.TEXT_TYPES | exp.DataType.TEMPORAL_TYPES
+) - {exp.DataType.Type.BIT}
 
 
 class UnregisteredCombinationError(ValueError):
@@ -45,25 +116,40 @@ class UnregisteredCombinationError(ValueError):
         self.expression = expression
 
 
+class _Kind(Enum):
+    """What a value is, which decides what may still be calculated from it."""
+
+    OTHER = auto()  #: not evidence, and nothing built from it is
+    QUANTITY = auto()  #: a stored value or a total: may be summed, divided, compared
+    QUOTIENT = auto()  #: a ratio or a distinct count: may be divided or compared, never summed
+    CHANGE = auto()  #: a difference of two like values: may be divided by one of them
+    FINAL = auto()  #: evidence as it stands: nothing further may be calculated from it
+
+
 @dataclass(frozen=True, slots=True)
-class _Origin:
-    """What reaches a value: warehouse columns, something else, both, or neither."""
+class _Value:
+    """A kind, and the warehouse measures it was read from."""
 
-    warehouse: bool = False
-    foreign: bool = False
-
-    def __or__(self, other: _Origin) -> _Origin:
-        return _Origin(self.warehouse or other.warehouse, self.foreign or other.foreign)
+    kind: _Kind
+    reads: frozenset[str] = frozenset()
 
 
-_NOTHING = _Origin()
-_WAREHOUSE = _Origin(warehouse=True)
-_FOREIGN = _Origin(foreign=True)
+_OTHER = _Value(_Kind.OTHER)
+_COMPARABLE: Final = frozenset({_Kind.QUANTITY, _Kind.QUOTIENT})
 
 
 def measure_token(node: exp.Expr) -> str:
     """The canonical spelling of an aggregate, as the registry's allowlist writes it."""
     return node.sql(dialect=DIALECT).lower()
+
+
+def _either(values: list[_Value]) -> _Value:
+    """A value that may be any of ``values``, such as the branches of a ``CASE``."""
+    if not values or any(v.kind is _Kind.OTHER for v in values):
+        return _OTHER
+    if all(v == values[0] for v in values):
+        return values[0]
+    return _Value(_Kind.FINAL, frozenset().union(*(v.reads for v in values)))
 
 
 def _is_zero(node: object) -> bool:
@@ -97,6 +183,12 @@ def _value_children(node: exp.Expr) -> Iterator[exp.Expr]:
         yield from node.iter_expressions()
 
 
+def _own_nodes(select: exp.Select) -> Iterator[exp.Expr]:
+    """Every node of ``select`` that does not belong to a query nested inside it."""
+    for child in select.iter_expressions():
+        yield from child.walk(prune=lambda n: isinstance(n, (exp.Select, exp.SetOperation)))
+
+
 class Lineage:
     """Traces the outputs of one parsed, single-statement query."""
 
@@ -104,6 +196,10 @@ class Lineage:
         """Index every scope. Raises ``sqlglot.errors.SqlglotError`` on unresolvable names."""
         self._root = tree.unnest() if isinstance(tree, exp.Subquery) else tree
         self._scopes: dict[int, Scope] = {id(s.expression): s for s in traverse_scope(tree)}
+        #: ``s + s`` nested forty deep names a trillion leaves. Each is traced once.
+        self._values: dict[int, _Value] = {}
+        self._whole: dict[int, bool] = {}
+        self._positions: dict[int, bool] = {}
 
     # ------------------------------------------------------------------ outputs
 
@@ -113,12 +209,14 @@ class Lineage:
         return len(self._projections(self._root))
 
     def unlicensed_outputs(self) -> frozenset[int]:
-        """Positions of output columns that are not built only from warehouse columns."""
+        """Positions of output columns that are not evidence."""
+        if self._root.find(exp.Pivot):  # turns names into values, or values into names
+            return frozenset(range(self.width))
         unlicensed: set[int] = set()
         for select in self._branches(self._root):
             for index, projection in enumerate(select.expressions):
-                origin = self._origin(projection, self._scopes.get(id(select)), frozenset())
-                if origin.foreign or not origin.warehouse:
+                value = self._value(projection, self._scopes.get(id(select)))
+                if value.kind is _Kind.OTHER:
                     unlicensed.add(index)
         # `UNION BY NAME` matches columns by name, so positions no longer line up. Be blunt.
         if unlicensed and any(
@@ -141,67 +239,188 @@ class Lineage:
         first = next(self._branches(node), None)
         return list(first.expressions) if first is not None else []
 
-    # ------------------------------------------------------------------ origins
+    # ------------------------------------------------------------------- origin
 
-    def _origin(self, node: exp.Expr, scope: Scope | None, seen: frozenset[int]) -> _Origin:
-        if isinstance(node, (exp.Literal, exp.Boolean)):
-            return _FOREIGN
-        if isinstance(node, exp.Star):
-            return _WAREHOUSE
+    def _value(self, node: exp.Expr, scope: Scope | None) -> _Value:
+        """Classify ``node``. A name defined through itself reads nothing, so it is OTHER."""
+        if id(node) not in self._values:
+            self._values[id(node)] = _OTHER
+            self._values[id(node)] = self._classify(node, scope)
+        return self._values[id(node)]
+
+    def _classify(self, node: exp.Expr, scope: Scope | None) -> _Value:
         if isinstance(node, exp.Column):
-            found = _NOTHING
-            for expression, inner in self._resolve(node, scope, seen):
-                found |= (
-                    _WAREHOUSE
-                    if expression is None
-                    else self._origin(expression, inner, seen | {id(expression)})
-                )
-            return found if found != _NOTHING else _FOREIGN
+            return _either([self._read(node, e, s) for e, s in self._resolve(node, scope)])
         if isinstance(node, (exp.Subquery, exp.Select, exp.SetOperation)):
-            found = _NOTHING
-            for select in self._branches(node):
-                inner = self._scopes.get(id(select))
-                for projection in select.expressions[:1]:
-                    found |= self._origin(projection, inner, seen)
-            return found if found != _NOTHING else _FOREIGN
-        if isinstance(node, exp.Count) and self._is_row_limited(scope):
-            return _FOREIGN  # counting the rows of a LIMIT returns the LIMIT
+            return _either(
+                [
+                    self._value(select.expressions[0], self._scopes.get(id(select)))
+                    for select in self._branches(node)
+                ]
+            )
+        if isinstance(node, _SAME_VALUE):
+            return self._value(node.this, scope)
+        if isinstance(node, exp.Cast):
+            return self._value(node.this, scope) if node.to.this in _VALUE_TYPES else _OTHER
+        if isinstance(node, (exp.Case, exp.If, exp.Coalesce)):
+            branches = [c for c in _value_children(node) if not isinstance(c, exp.Null)]
+            return _either([self._value(c, scope) for c in branches])
+        if isinstance(node, exp.Window):
+            # Ordered, a window numbers the rows: `count(*) over (order by x)` is 1, 2, 3...
+            ordered = any(node.args.get(key) for key in ("order", "spec", "alias"))
+            return _OTHER if ordered else self._value(node.this, scope)
+        if isinstance(node, exp.AggFunc):
+            return self._total(node, scope)
+        if isinstance(node, (exp.Div, exp.IntDiv, exp.Sub)):
+            combine = self._difference if isinstance(node, exp.Sub) else self._quotient
+            return combine(self._value(node.this, scope), self._value(node.expression, scope))
+        return self._date_part(node, scope)
 
-        found = _NOTHING
-        for child in _value_children(node):
-            found |= self._origin(child, scope, seen)
-        # row_number(), now(), random(), pi(): a value that read nothing.
-        if found == _NOTHING and isinstance(node, exp.Func):
-            return _FOREIGN
-        return found
+    def _read(self, column: exp.Column, source: exp.Expr | None, scope: Scope | None) -> _Value:
+        if source is not None:
+            return self._value(source, scope)
+        name = column.name.lower()
+        # `rowid` is a position. `where rowid < 412` is a LIMIT by another name.
+        return _OTHER if name == "rowid" else _Value(_Kind.QUANTITY, frozenset({name}))
 
-    def _is_row_limited(self, scope: Scope | None, depth: int = 0) -> bool:
-        if scope is None or depth > 20 or scope.expression.args.get("sample"):
-            return True
-        for source in scope.sources.values():
-            if not isinstance(source, Scope):
-                if source.args.get("sample") or isinstance(source.parent, exp.TableSample):
-                    return True
-                continue
-            query = source.expression
-            if any(query.args.get(key) for key in ("limit", "offset", "sample")):
-                return True
-            if self._is_row_limited(source, depth + 1):
-                return True
-            if isinstance(query, exp.SetOperation) and self._is_union_limited(query, depth):
-                return True
-        return False
+    def _total(self, node: exp.AggFunc, scope: Scope | None) -> _Value:
+        if scope is None or not self._reads_whole_rows(scope):
+            return _OTHER
+        if isinstance(node, exp.Count):
+            distinct = isinstance(node.this, exp.Distinct)
+            # A person who bought on two days is one customer, so distinct counts do not add up.
+            kind = _Kind.QUOTIENT if distinct else _Kind.QUANTITY
+            return _Value(kind, frozenset({measure_token(node)}))
+        value = self._value(node.this, scope)
+        if isinstance(node, exp.Sum):
+            return value if value.kind is _Kind.QUANTITY and len(value.reads) == 1 else _OTHER
+        # Whether an average is a metric is the registry's decision, made before this one.
+        if isinstance(node, (exp.Avg, exp.Min, exp.Max, exp.Median)):
+            return _Value(_Kind.QUOTIENT, value.reads) if value.kind in _COMPARABLE else _OTHER
+        return _OTHER
 
-    def _is_union_limited(self, query: exp.SetOperation, depth: int) -> bool:
-        if query.find(exp.Limit, exp.Offset, exp.Fetch, exp.TableSample):
-            return True
-        return any(
-            self._is_row_limited(self._scopes.get(id(select)), depth + 1)
-            for select in self._branches(query)
+    @staticmethod
+    def _difference(left: _Value, right: _Value) -> _Value:
+        # One subtraction, never two: `a - (b - c)` is an addition.
+        if left.kind in _COMPARABLE and left == right:
+            return _Value(_Kind.CHANGE, left.reads)
+        return _OTHER
+
+    @staticmethod
+    def _quotient(left: _Value, right: _Value) -> _Value:
+        if right.kind not in _COMPARABLE:
+            return _OTHER
+        if left.kind in _COMPARABLE:
+            return _Value(_Kind.QUOTIENT, left.reads | right.reads)
+        if left.kind is _Kind.CHANGE and left.reads == right.reads:
+            return _Value(_Kind.FINAL, left.reads)
+        return _OTHER
+
+    def _date_part(self, node: exp.Expr, scope: Scope | None) -> _Value:
+        date: exp.Expr | None = None
+        if isinstance(node, _DATE_PARTS):
+            date = node.this
+        elif isinstance(node, exp.Extract) and node.name.lower() in _UNITS:
+            date = node.expression
+        elif (
+            isinstance(node, exp.Anonymous)
+            and str(node.this).lower() in _UNIT_FUNCTIONS
+            and len(node.expressions) == 2
+            and node.expressions[0].name.lower() in _UNITS
+        ):
+            date = node.expressions[1]
+        if date is None:
+            return _OTHER
+        value = self._value(date, scope)
+        return value if value.kind is _Kind.OTHER else _Value(_Kind.FINAL, value.reads)
+
+    # --------------------------------------------------------------- whole rows
+
+    def _reads_whole_rows(self, scope: Scope) -> bool:
+        """Does an aggregate in ``scope`` read each row its filters select exactly once?"""
+        key = id(scope.expression)
+        if key not in self._whole:
+            self._whole[key] = False
+            self._whole[key] = self._is_plain(scope) and all(
+                self._passes_whole_rows(source)
+                for source in self._inputs(scope)
+                if isinstance(source, Scope)
+            )
+        return self._whole[key]
+
+    def _is_plain(self, scope: Scope) -> bool:
+        """One source, unsampled, and no filter on where a row stands."""
+        select = scope.expression
+        if not isinstance(select, exp.Select) or len(scope.selected_sources) != 1:
+            return False
+        for node in _own_nodes(select):
+            if isinstance(node, (exp.Join, exp.Lateral, exp.TableSample, exp.Pivot)):
+                return False
+            if isinstance(node, (exp.Where, exp.Having, exp.Filter, exp.Case, exp.If)) and any(
+                self._is_position(column, scope) for column in node.find_all(exp.Column)
+            ):
+                return False
+        return True
+
+    def _is_position(self, column: exp.Column, scope: Scope | None) -> bool:
+        """`where rowid < 412` and `where rn <= 412` are a LIMIT by another name."""
+        if id(column) not in self._positions:
+            self._positions[id(column)] = False
+            self._positions[id(column)] = any(
+                column.name.lower() == "rowid"
+                if source is None
+                else source.find(exp.Window) is not None
+                or any(self._is_position(c, inner) for c in source.find_all(exp.Column))
+                for source, inner in self._resolve(column, scope)
+            )
+        return self._positions[id(column)]
+
+    @staticmethod
+    def _inputs(scope: Scope) -> Iterator[object]:
+        """What decides which rows ``scope`` reads: its table, and any query in its filters."""
+        for _, source in scope.selected_sources.values():
+            yield source
+        yield from scope.subquery_scopes
+
+    @staticmethod
+    def _is_one_row_each(expression: exp.Expr) -> bool:
+        return all(
+            isinstance(n, _ONE_ROW_EACH)
+            or (isinstance(n, exp.Anonymous) and str(n.this).lower() in _UNIT_FUNCTIONS)
+            for n in expression.find_all(exp.Func)
         )
 
+    @staticmethod
+    def _is_small(query: exp.Select) -> bool:
+        limit = query.args.get("limit")
+        if limit is None:
+            return not query.args.get("offset")
+        count = limit.expression if isinstance(limit, exp.Limit) else None
+        return (
+            isinstance(count, exp.Literal)
+            and count.is_int
+            and int(count.name) <= _SMALL_LIMIT
+            and not limit.args.get("limit_options")  # LIMIT 10 PERCENT
+        )
+
+    def _passes_whole_rows(self, source: Scope) -> bool:
+        """Does a subquery hand on its rows, with none dropped by position and none repeated?"""
+        query = source.expression
+        if not isinstance(query, exp.Select):
+            return False  # a UNION can list the same rows twice
+        if query.args.get("qualify") or not self._is_small(query):
+            return False
+        if any(isinstance(n, _SUBTOTALS) for n in _own_nodes(query)):
+            return False  # subtotals listed beside the rows they add up
+        shape = [*query.expressions, *filter(None, [query.args.get("group")])]
+        if not all(self._is_one_row_each(expression) for expression in shape):
+            return False
+        return self._reads_whole_rows(source)
+
+    # -------------------------------------------------------------------- names
+
     def _resolve(
-        self, column: exp.Column, scope: Scope | None, seen: frozenset[int]
+        self, column: exp.Column, scope: Scope | None
     ) -> list[tuple[exp.Expr | None, Scope | None]]:
         """Every expression ``column`` may name. ``None`` stands for a real table column.
 
@@ -209,11 +428,13 @@ class Lineage:
         """
         name = column.name.lower()
         while scope is not None:
+            # Only what this SELECT reads from. An unused CTE defines none of its names.
+            selected = {alias: source for alias, (_, source) in scope.selected_sources.items()}
             qualifier = column.table
             sources = (
-                [scope.sources[qualifier]]
-                if qualifier and qualifier in scope.sources
-                else ([] if qualifier else list(scope.sources.values()))
+                [selected[qualifier]]
+                if qualifier and qualifier in selected
+                else ([] if qualifier else list(selected.values()))
             )
             derived: list[tuple[exp.Expr | None, Scope | None]] = []
             has_table = False
@@ -223,8 +444,7 @@ class Lineage:
                 else:
                     has_table = True
             if derived:
-                # A name that is being resolved through itself is a recursive CTE.
-                return [(e, s) for e, s in derived if e is None or id(e) not in seen]
+                return derived
             if has_table:
                 # DuckDB lets a projection reuse an alias from the same SELECT list. Without
                 # the table's schema the two readings cannot be told apart, so count both.
@@ -236,7 +456,6 @@ class Lineage:
                         if isinstance(p, exp.Alias)
                         and p.alias.lower() == name
                         and column not in p.find_all(exp.Column)
-                        and id(p.this) not in seen
                     )
                 return found
             scope = scope.parent
@@ -282,7 +501,7 @@ class Lineage:
         for scope in list(self._scopes.values()):
             if isinstance(scope.expression, exp.Select):
                 for projection in scope.expression.expressions:
-                    measures.of(projection, scope, frozenset())
+                    measures.of(projection, scope)
 
 
 class _Measures:
@@ -294,21 +513,30 @@ class _Measures:
         self._lineage = lineage
         self._aggregates = aggregates
         self._ratios = ratios
+        self._carried: dict[int, frozenset[str]] = {}
 
-    def of(self, node: exp.Expr, scope: Scope | None, seen: frozenset[int]) -> frozenset[str]:
+    def of(self, node: exp.Expr, scope: Scope | None) -> frozenset[str]:
+        if id(node) not in self._carried:
+            self._carried[id(node)] = (
+                frozenset()
+            )  # a name defined through itself carries nothing
+            self._carried[id(node)] = self._combine(node, scope)
+        return self._carried[id(node)]
+
+    def _combine(self, node: exp.Expr, scope: Scope | None) -> frozenset[str]:
         if isinstance(node, exp.Column):
-            return self._column(node, scope, seen)
+            return self._column(node, scope)
         if isinstance(node, (exp.Subquery, exp.Select, exp.SetOperation)):
             carried: frozenset[str] = frozenset()
             for select in self._lineage._branches(node):
                 inner = self._lineage._scopes.get(id(select))
                 for projection in select.expressions[:1]:
-                    carried |= self.of(projection, inner, seen)
+                    carried |= self.of(projection, inner)
             return carried
         if isinstance(node, exp.AggFunc):
-            return self._aggregate(node, scope, seen)
+            return self._aggregate(node, scope)
 
-        operands = [m for c in _value_children(node) if (m := self.of(c, scope, seen))]
+        operands = [m for c in _value_children(node) if (m := self.of(c, scope))]
         if isinstance(node, (exp.Div, exp.IntDiv, exp.Mul)):
             return self._product(node, operands)
         governed = {m for m in operands if any(self._is_governed(t) for t in m)}
@@ -332,28 +560,24 @@ class _Measures:
     def _is_governed(self, token: str) -> bool:
         return not token.startswith("column ")
 
-    def _column(
-        self, node: exp.Column, scope: Scope | None, seen: frozenset[int]
-    ) -> frozenset[str]:
+    def _column(self, node: exp.Column, scope: Scope | None) -> frozenset[str]:
         carried: frozenset[str] = frozenset()
-        for expression, inner in self._lineage._resolve(node, scope, seen):
+        for expression, inner in self._lineage._resolve(node, scope):
             if expression is None:
                 # One row of the daily mart already is the sum for that campaign and day.
                 summed = f"sum({node.name.lower()})"
                 known = summed in self._aggregates
                 carried |= {summed if known else f"column {node.name.lower()}"}
             else:
-                carried |= self.of(expression, inner, seen | {id(expression)})
+                carried |= self.of(expression, inner)
         return carried
 
-    def _aggregate(
-        self, node: exp.AggFunc, scope: Scope | None, seen: frozenset[int]
-    ) -> frozenset[str]:
+    def _aggregate(self, node: exp.AggFunc, scope: Scope | None) -> frozenset[str]:
         # `sum(spend_usd)` over a subquery that aliased revenue to `spend_usd` is revenue.
         inherited: frozenset[str] = frozenset()
         for column in node.find_all(exp.Column):
-            for expression, inner in self._lineage._resolve(column, scope, seen):
+            for expression, inner in self._lineage._resolve(column, scope):
                 if expression is not None:
-                    inherited |= self.of(expression, inner, seen | {id(expression)})
+                    inherited |= self.of(expression, inner)
         governed = frozenset(t for t in inherited if self._is_governed(t))
         return governed or frozenset({measure_token(node)})

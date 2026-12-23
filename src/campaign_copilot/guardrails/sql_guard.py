@@ -22,14 +22,16 @@ Rules, in order:
    Otherwise the model can turn its own guess into a "tool fact" with
    ``SELECT 412000 AS spend`` and defeat the grounding gate. For the same reason, rows
    written into the query itself (``VALUES``, ``UNNEST``) are not a source.
-8. Registered aggregates may be combined only as a registered metric, or with themselves.
+8. ``WITH RECURSIVE`` is rejected. It is a loop, and a loop can count to any number.
+9. Registered aggregates may be combined only as a registered metric, or with themselves.
    ``sum(revenue_usd) / sum(impressions)`` uses two allowed atoms to invent a third metric.
-9. A ``LIMIT`` is injected if absent and clamped if excessive.
+10. A ``LIMIT`` is injected if absent and clamped if excessive.
 
-Passing the rules makes a query safe to run. It does not make every number in the result a
-warehouse number: ``length('...')`` is legal SQL. :attr:`GuardResult.unlicensed` lists the
-output columns that were not built from warehouse columns, so that the caller can show them
-without letting them support a claim. See :mod:`campaign_copilot.guardrails.lineage`.
+Passing the rules makes a query safe to run. It does not make every number in the result
+evidence: ``length(channel)`` and ``spend + spend`` are legal SQL.
+:attr:`GuardResult.unlicensed` lists the output columns that are neither stored values nor
+metrics, so that the caller can show them without letting them support a claim. See
+:mod:`campaign_copilot.guardrails.lineage`.
 
 The guard returns rewritten SQL. ``run_sql`` executes *that*, never the original string.
 """
@@ -41,7 +43,7 @@ from typing import TYPE_CHECKING, Final, cast
 
 import sqlglot
 from sqlglot import exp
-from sqlglot.errors import ParseError, SqlglotError
+from sqlglot.errors import SqlglotError
 
 from campaign_copilot.guardrails.lineage import Lineage, UnregisteredCombinationError
 
@@ -96,6 +98,7 @@ class ViolationCode(str):
     UNREGISTERED_AGGREGATE = "UNREGISTERED_AGGREGATE"
     TABLE_REQUIRED = "TABLE_REQUIRED"
     LITERAL_PROJECTION = "LITERAL_PROJECTION"
+    RECURSION_NOT_ALLOWED = "RECURSION_NOT_ALLOWED"
     UNREGISTERED_COMBINATION = "UNREGISTERED_COMBINATION"
 
 
@@ -143,7 +146,7 @@ class GuardResult:
 
     sql: str
     warnings: list[str] = field(default_factory=list)
-    #: Positions of output columns whose numbers did not come from warehouse columns.
+    #: Positions of output columns whose numbers may be shown and may not support a claim.
     unlicensed: frozenset[int] = frozenset()
     #: How many columns the query was written to return, or ``None`` when a star hides it.
     width: int | None = None
@@ -162,8 +165,17 @@ class SqlGuard:
         """Validate ``sql`` and return a rewritten, safe-to-execute query.
 
         Raises:
-            GuardrailViolation: if any rule fails. Inspect ``.code`` to repair.
+            GuardrailViolation: if any rule fails. Inspect ``.code`` to repair. It is the only
+                exception: a query the parser chokes on is a bad query, not the end of the run.
         """
+        try:
+            return self._check(sql)
+        except RecursionError as err:
+            raise GuardrailViolation(
+                ViolationCode.PARSE_ERROR, "The query is nested too deeply to check."
+            ) from err
+
+    def _check(self, sql: str) -> GuardResult:
         tree = self._parse_single(sql)
         self._assert_select(tree)
 
@@ -173,6 +185,7 @@ class SqlGuard:
         # FORBIDDEN_FUNCTIONS was never reached. Deleting the entire denylist broke no test
         # (docs/AUDIT.md, R2-7), because the test accepted either violation code.
         self._check_functions(tree)
+        self._check_recursion(tree)
         self._check_inline_rows(tree)
         self._check_tables(tree)
         self._check_table_source(tree)
@@ -203,7 +216,7 @@ class SqlGuard:
     def _parse_single(sql: str) -> exp.Expression:
         try:
             statements = [s for s in sqlglot.parse(sql, read=DIALECT) if s is not None]
-        except ParseError as err:
+        except SqlglotError as err:  # an unclosed quote is a TokenError, not a ParseError
             raise GuardrailViolation(
                 ViolationCode.PARSE_ERROR, f"Query is not valid DuckDB SQL: {err}"
             ) from err
@@ -265,6 +278,19 @@ class SqlGuard:
                     f"Table {qualified!r} is not on the allowlist. Permitted: "
                     f"{sorted(self.config.allowed_tables)}",
                 )
+
+    @staticmethod
+    def _check_recursion(tree: exp.Expression) -> None:
+        """Reject ``WITH RECURSIVE``. It is a loop, and a loop can count to any number.
+
+        The marts hold no hierarchy to walk, so nothing the agent is asked needs one.
+        """
+        if any(node.args.get("recursive") for node in tree.find_all(exp.With)):
+            raise GuardrailViolation(
+                ViolationCode.RECURSION_NOT_ALLOWED,
+                "WITH RECURSIVE generates rows that the warehouse never held. Use ordinary "
+                "CTEs over the allowlisted tables.",
+            )
 
     @staticmethod
     def _check_inline_rows(tree: exp.Expression) -> None:
