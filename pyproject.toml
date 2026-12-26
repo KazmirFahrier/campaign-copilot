@@ -27,7 +27,7 @@ warehouse = ["dbt-core>=1.8", "dbt-duckdb>=1.8"]
 # Not in the production lock: the API never builds a deck, and python-pptx brings Pillow with it.
 reporting = ["python-pptx>=1.0"]
 service = [
-    "anthropic>=0.49,<1",
+    "anthropic>=0.49,<3",
     "fastapi>=0.110",
     "uvicorn[standard]>=0.30",
     "httpx>=0.27",
